@@ -158,6 +158,22 @@ final class HealthImportService
         ];
     }
 
+    public function recentRecords(int $userId, int $limit = 20): array
+    {
+        global $wpdb;
+
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                'SELECT id, metric_type, value_decimal, unit, start_at, end_at, source, timezone FROM ' . Tables::prefixed('health_records') . ' WHERE wp_user_id = %d ORDER BY COALESCE(end_at, start_at) DESC LIMIT %d',
+                $userId,
+                max(1, min(100, $limit))
+            ),
+            ARRAY_A
+        );
+
+        return is_array($rows) ? $rows : [];
+    }
+
     private function normalizeDateTime(mixed $value): ?string
     {
         if (! is_string($value) || trim($value) === '') {
@@ -185,4 +201,3 @@ final class HealthImportService
         ]));
     }
 }
-

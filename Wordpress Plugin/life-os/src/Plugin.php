@@ -55,7 +55,7 @@ final class Plugin
         (new SettingsPage($options, $discordOAuthService, $pageProvisioner, $voiceMonkeyService))->boot();
         (new FinanceConnectionsPage($financeProvider))->boot();
         $pageProvisioner->boot();
-        (new Shortcodes($taskService, $moodService, $healthImportService, $financeProvider, $timelineRepository, $pageProvisioner))->boot();
+        (new Shortcodes($taskService, $moodService, $healthImportService, $financeProvider, $timelineRepository, $pageProvisioner, $options))->boot();
         (new RestApi(
             $options,
             $hmac,

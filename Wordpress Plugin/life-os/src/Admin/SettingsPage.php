@@ -110,6 +110,23 @@ final class SettingsPage
         echo '<tr><th>Voice Monkey</th><td>' . ($settings['voice_monkey_enabled'] === '1' ? 'Enabled' : 'Disabled') . '</td></tr>';
         echo '</tbody></table>';
 
+        $healthPage = $this->pageProvisioner->pages()['health'] ?? null;
+        $healthPageUrl = is_array($healthPage) && ! empty($healthPage['url']) ? (string) $healthPage['url'] : '';
+        $healthEndpoint = rest_url('life-os/v1/health/import');
+        echo '<h2>Health Bridge Setup</h2>';
+        echo '<p>LIFE OS accepts signed health imports from an iPhone Shortcut, script, or bridge service. Apple Health access stays on your device or bridge; the plugin only receives the records you choose to send.</p>';
+        echo '<ol style="max-width:900px">';
+        echo '<li>Save a <strong>Health Bridge Secret</strong> in the settings below.</li>';
+        echo '<li>Send a signed <code>POST</code> request to <code>' . esc_html($healthEndpoint) . '</code>.</li>';
+        echo '<li>Include <code>X-LifeOS-Bridge-Id</code>, <code>X-LifeOS-Timestamp</code>, <code>X-LifeOS-Nonce</code>, and <code>X-LifeOS-Signature</code> headers.</li>';
+        echo '<li>Build the signature string as <code>{timestamp}.{nonce}.POST./health/import.{rawBody}</code> and sign it with HMAC SHA-256 using the Health Bridge Secret.</li>';
+        echo '<li>Send JSON with <code>wp_user_id</code>, <code>source</code>, <code>timezone</code>, and a <code>records</code> array. Each record should include at least <code>type</code> and <code>start_at</code>.</li>';
+        echo '<li>Open the Health suite after your first import to confirm records and summary cards are showing up.</li>';
+        echo '</ol>';
+        if ($healthPageUrl !== '') {
+            echo '<p><a class="button button-secondary" href="' . esc_url($healthPageUrl) . '" target="_blank" rel="noreferrer noopener">Open Health Suite</a></p>';
+        }
+
         echo '<h2>Feature Pages</h2>';
         echo '<p>LIFE OS can auto-create pages for new features and optionally retire managed pages when a feature is removed from the registry.</p>';
         echo '<p><a class="button button-secondary" href="' . esc_url(wp_nonce_url(admin_url('admin-post.php?action=life_os_sync_feature_pages'), 'life_os_sync_feature_pages')) . '">Sync Feature Pages Now</a></p>';

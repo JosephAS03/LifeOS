@@ -38,3 +38,15 @@ The WordPress plugin now references that repo directly in its header and include
 Recommended asset name:
 
 - `life-os.zip`
+
+## Health Setup
+
+LIFE OS health imports are bridge-based. The plugin does not read Apple Health directly; instead, an iPhone Shortcut, script, or another bridge service sends signed JSON records into WordPress.
+
+1. In WordPress Admin, open `LIFE OS` and save a `Health Bridge Secret`.
+2. Send `POST` requests to `https://your-site.com/wp-json/life-os/v1/health/import`.
+3. Include headers `X-LifeOS-Bridge-Id`, `X-LifeOS-Timestamp`, `X-LifeOS-Nonce`, and `X-LifeOS-Signature`.
+4. Build the signature as `{timestamp}.{nonce}.POST./health/import.{rawBody}` and sign it with HMAC SHA-256 using the Health Bridge Secret.
+5. Send JSON containing `wp_user_id`, `source`, `timezone`, and `records`.
+6. Give each record at least `type` and `start_at`. Add `source_id` whenever possible so retries do not create duplicates.
+7. Open the Health suite after import to confirm summary cards and the recent-record table are updating.
