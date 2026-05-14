@@ -414,7 +414,7 @@ final class RestApi
         $state = (string) $request->get_param('state');
 
         if ($code === '' || $state === '') {
-            return Response::error('life_os_invalid_callback', 'Missing Discord OAuth code or state.', 400);
+            return Response::error('life_os_invalid_callback', 'Missing Discord OAuth code or state. Start from the LIFE OS Connect Discord button, not the raw redirect URI or Discord Developer Portal test link.', 400);
         }
 
         $this->discordOAuthService->handleCallback($code, $state);

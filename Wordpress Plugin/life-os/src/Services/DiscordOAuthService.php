@@ -58,7 +58,10 @@ final class DiscordOAuthService
             'https://discord.com/oauth2/authorize'
         );
 
-        wp_safe_redirect($authorizeUrl);
+        // This redirect intentionally leaves WordPress for Discord's OAuth authorize page.
+        // wp_safe_redirect() rejects external hosts by default and falls back to wp-admin,
+        // which prevents the Connect Discord button from ever reaching Discord.
+        wp_redirect($authorizeUrl);
         exit;
     }
 
@@ -75,7 +78,7 @@ final class DiscordOAuthService
         $state = isset($_GET['state']) ? sanitize_text_field(wp_unslash((string) $_GET['state'])) : '';
 
         if ($code === '' || $state === '') {
-            $this->redirectToSettings('discord_error', 'Missing Discord OAuth code or state.');
+            $this->redirectToSettings('discord_error', 'Missing Discord OAuth code or state. Start from the LIFE OS Connect Discord button, not the raw redirect URI or Discord Developer Portal test link.');
         }
 
         $this->handleCallback($code, $state);
