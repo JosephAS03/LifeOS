@@ -23,10 +23,67 @@ class LifeOsClient {
     });
   }
 
-  async listTasks(status) {
+  async botSync() {
+    const params = new URLSearchParams({
+      wp_user_id: String(this.wpUserId)
+    });
+
+    return this.request(`/bot/sync?${params.toString()}`, {
+      method: 'GET',
+      sourceHeader: ['X-LifeOS-Bot-Id', this.botId]
+    });
+  }
+
+  async markVoiceMonkeySent(id, providerReference) {
+    return this.request(`/bot/voice-monkey/${id}/sent`, {
+      method: 'POST',
+      body: {
+        wp_user_id: this.wpUserId,
+        provider_reference: providerReference || null
+      },
+      sourceHeader: ['X-LifeOS-Bot-Id', this.botId]
+    });
+  }
+
+  async markVoiceMonkeyFailed(id, error) {
+    return this.request(`/bot/voice-monkey/${id}/failed`, {
+      method: 'POST',
+      body: {
+        wp_user_id: this.wpUserId,
+        error
+      },
+      sourceHeader: ['X-LifeOS-Bot-Id', this.botId]
+    });
+  }
+
+  async createVoiceReminder(payload) {
+    return this.request('/voice-reminders', {
+      method: 'POST',
+      body: {
+        ...payload,
+        wp_user_id: this.wpUserId
+      },
+      sourceHeader: ['X-LifeOS-Bot-Id', this.botId]
+    });
+  }
+
+  async markVoiceReminderSent(id) {
+    return this.request(`/voice-reminders/${id}/sent`, {
+      method: 'POST',
+      body: {
+        wp_user_id: this.wpUserId
+      },
+      sourceHeader: ['X-LifeOS-Bot-Id', this.botId]
+    });
+  }
+
+  async listTasks(status, visibleOnly = false) {
     const params = new URLSearchParams();
     if (status) {
       params.set('status', status);
+    }
+    if (visibleOnly) {
+      params.set('visible_only', '1');
     }
     params.set('limit', '10');
     params.set('wp_user_id', String(this.wpUserId));

@@ -23,13 +23,15 @@ final class PageProvisioner
 
     public function boot(): void
     {
+        add_action('init', [$this, 'maybeSync']);
         add_action('admin_init', [$this, 'maybeSync']);
         add_action('admin_post_life_os_sync_feature_pages', [$this, 'handleManualSync']);
+        add_filter('the_content', [$this, 'renderManagedPageContent'], 99);
     }
 
     public function maybeSync(): void
     {
-        if (! current_user_can('manage_life_os')) {
+        if (! $this->canManage()) {
             return;
         }
 
@@ -106,6 +108,15 @@ final class PageProvisioner
             update_post_meta($page->ID, self::META_KEY, $key);
             update_post_meta($page->ID, self::MANAGED_META_KEY, '1');
 
+            $expectedContent = $this->pageContent($feature);
+            if ((string) $page->post_content !== $expectedContent) {
+                wp_update_post([
+                    'ID' => $page->ID,
+                    'post_content' => $expectedContent,
+                ]);
+                $updated++;
+            }
+
             $resolved[$key] = [
                 'id' => (int) $page->ID,
                 'slug' => $feature['slug'],
@@ -174,7 +185,7 @@ final class PageProvisioner
 
     public function handleManualSync(): void
     {
-        if (! current_user_can('manage_life_os')) {
+        if (! $this->canManage()) {
             wp_die('You do not have permission to sync LIFE OS feature pages.', 403);
         }
 
@@ -193,10 +204,47 @@ final class PageProvisioner
         exit;
     }
 
+    public function renderManagedPageContent(string $content): string
+    {
+        if (! is_singular('page')) {
+            return $content;
+        }
+
+        $post = get_post();
+        if (! $post instanceof \WP_Post) {
+            return $content;
+        }
+
+        $featureKey = (string) get_post_meta((int) $post->ID, self::META_KEY, true);
+        $feature = $featureKey !== '' ? $this->featureRegistry->get($featureKey) : null;
+
+        if ($feature === null) {
+            foreach ($this->featureRegistry->all() as $candidate) {
+                if ((string) ($candidate['slug'] ?? '') === (string) $post->post_name) {
+                    $feature = $candidate;
+                    break;
+                }
+            }
+        }
+
+        if (! is_array($feature) || empty($feature['shortcode'])) {
+            return $content;
+        }
+
+        return do_shortcode((string) $feature['shortcode']);
+    }
+
     private function allCurrentPagesExist(): bool
     {
-        foreach ($this->pages() as $page) {
-            if (! $page['exists']) {
+        $pages = $this->pages();
+        foreach ($this->featureRegistry->all() as $key => $feature) {
+            $page = $pages[$key] ?? null;
+            if (! is_array($page) || ! $page['exists']) {
+                return false;
+            }
+
+            $post = ! empty($page['id']) ? get_post((int) $page['id']) : null;
+            if (! $post instanceof \WP_Post || (string) $post->post_content !== $this->pageContent($feature)) {
                 return false;
             }
         }
@@ -224,10 +272,11 @@ final class PageProvisioner
 
     private function pageContent(array $feature): string
     {
-        return sprintf(
-            "This page is managed by the LIFE OS feature registry.\n\n%s\n\n%s",
-            $feature['description'],
-            $feature['shortcode']
-        );
+        return (string) $feature['shortcode'];
+    }
+
+    private function canManage(): bool
+    {
+        return current_user_can('manage_life_os') || current_user_can('manage_options');
     }
 }

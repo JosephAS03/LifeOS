@@ -78,6 +78,18 @@ const commandDefinitions = [
         .setName('days')
         .setDescription('How many days back to look.')
         .setRequired(false)
+    ),
+  new SlashCommandBuilder()
+    .setName('message-me')
+    .setDescription('Send or schedule a LIFE OS message to yourself.')
+    .addStringOption((option) =>
+      option.setName('message').setDescription('Message to send.').setRequired(true)
+    )
+    .addStringOption((option) =>
+      option
+        .setName('send_at')
+        .setDescription('Optional send time, e.g. 2026-05-27T21:30:00-04:00')
+        .setRequired(false)
     )
 ];
 
@@ -91,12 +103,12 @@ function formatMomentItem(item) {
   return `[${item.domain}] ${item.title} at ${when}`;
 }
 
-async function handleInteraction(interaction, lifeOsClient) {
+async function handleInteraction(interaction, lifeOsClient, memory) {
   const name = interaction.commandName;
 
   if (name === 'today') {
     const [tasksData, healthData] = await Promise.all([
-      lifeOsClient.listTasks('pending'),
+      lifeOsClient.listTasks('pending', true),
       lifeOsClient.healthSummary(new Date().toISOString().slice(0, 10))
     ]);
 
@@ -154,12 +166,20 @@ async function handleInteraction(interaction, lifeOsClient) {
     });
 
     await interaction.reply(`Created task #${result.task.id}: ${result.task.title}`);
+    if (memory) {
+      memory.upsertById('tasks', result.task);
+      memory.save();
+    }
     return;
   }
 
   if (name === 'task-done') {
     const id = interaction.options.getInteger('id', true);
     const result = await lifeOsClient.completeTask(id);
+    if (memory) {
+      memory.upsertById('tasks', result.task);
+      memory.save();
+    }
     await interaction.reply(`Completed task #${result.task.id}: ${result.task.title}`);
     return;
   }
@@ -168,6 +188,10 @@ async function handleInteraction(interaction, lifeOsClient) {
     const id = interaction.options.getInteger('id', true);
     const minutes = interaction.options.getInteger('minutes', true);
     const result = await lifeOsClient.snoozeTask(id, minutes);
+    if (memory) {
+      memory.upsertById('tasks', result.task);
+      memory.save();
+    }
     await interaction.reply(`Snoozed task #${result.task.id} to ${result.task.due_at} UTC`);
     return;
   }
@@ -204,6 +228,22 @@ async function handleInteraction(interaction, lifeOsClient) {
     });
 
     await interaction.reply(lines.join('\n'));
+    return;
+  }
+
+  if (name === 'message-me') {
+    const message = interaction.options.getString('message', true);
+    const sendAt = interaction.options.getString('send_at');
+    const result = await lifeOsClient.createVoiceReminder({
+      title: 'Message from Discord',
+      message,
+      scheduled_at: sendAt || new Date().toISOString()
+    });
+    if (memory) {
+      memory.upsertById('voiceReminders', result.voice_reminder);
+      memory.save();
+    }
+    await interaction.reply(sendAt ? `Scheduled message #${result.voice_reminder.id}.` : `Queued message #${result.voice_reminder.id}.`);
   }
 }
 

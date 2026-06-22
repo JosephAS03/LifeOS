@@ -22,8 +22,11 @@ final class Installer
 
     public static function maybeUpgrade(): void
     {
+        self::addCapabilities();
+
         $installedVersion = (string) get_option('life_os_db_version', '');
-        if ($installedVersion === LIFE_OS_VERSION) {
+        if ($installedVersion === LIFE_OS_VERSION && self::hasCoreTables()) {
+            self::ensureSchemaCompatibility();
             return;
         }
 
@@ -54,26 +57,31 @@ final class Installer
         $sql[] = 'CREATE TABLE ' . Tables::prefixed('tasks') . " (
             id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
             wp_user_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            group_id BIGINT UNSIGNED NULL,
             title VARCHAR(190) NOT NULL,
             description LONGTEXT NULL,
             status VARCHAR(32) NOT NULL DEFAULT 'pending',
             due_at DATETIME NULL,
-            decay_after_hours INT NULL,
+            decay_after_hours DECIMAL(8,2) NULL,
             priority VARCHAR(16) NOT NULL DEFAULT 'normal',
             source VARCHAR(64) NOT NULL DEFAULT 'manual',
+            recurrence_key VARCHAR(190) NULL,
             metadata_json LONGTEXT NULL,
             created_at DATETIME NOT NULL,
             updated_at DATETIME NOT NULL,
             completed_at DATETIME NULL,
             PRIMARY KEY  (id),
             KEY status_due (status, due_at),
-            KEY wp_user_id (wp_user_id)
+            KEY wp_user_id (wp_user_id),
+            KEY group_id (group_id),
+            KEY recurrence_key (recurrence_key)
         ) $charsetCollate;";
 
         $sql[] = 'CREATE TABLE ' . Tables::prefixed('task_vault') . " (
             id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
             task_id BIGINT UNSIGNED NOT NULL,
             wp_user_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            group_id BIGINT UNSIGNED NULL,
             title VARCHAR(190) NOT NULL,
             description LONGTEXT NULL,
             status VARCHAR(32) NOT NULL,
@@ -84,6 +92,47 @@ final class Installer
             PRIMARY KEY  (id),
             KEY task_id (task_id),
             KEY wp_user_id (wp_user_id)
+        ) $charsetCollate;";
+
+        $sql[] = 'CREATE TABLE ' . Tables::prefixed('task_groups') . " (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            wp_user_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            name VARCHAR(190) NOT NULL,
+            slug VARCHAR(190) NOT NULL,
+            type VARCHAR(32) NOT NULL DEFAULT 'custom',
+            notification_condition VARCHAR(32) NOT NULL DEFAULT 'none',
+            voice_message LONGTEXT NULL,
+            status VARCHAR(32) NOT NULL DEFAULT 'active',
+            metadata_json LONGTEXT NULL,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL,
+            PRIMARY KEY  (id),
+            KEY wp_user_id (wp_user_id),
+            KEY type_status (type, status)
+        ) $charsetCollate;";
+
+        $sql[] = 'CREATE TABLE ' . Tables::prefixed('task_recurring_rules') . " (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            wp_user_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            group_id BIGINT UNSIGNED NULL,
+            title VARCHAR(190) NOT NULL,
+            description LONGTEXT NULL,
+            priority VARCHAR(16) NOT NULL DEFAULT 'normal',
+            frequency VARCHAR(16) NOT NULL DEFAULT 'daily',
+            interval_count INT NOT NULL DEFAULT 1,
+            next_due_at DATETIME NULL,
+            end_at DATETIME NULL,
+            decay_after_hours DECIMAL(8,2) NULL,
+            seen_at_hours DECIMAL(8,2) NULL,
+            status VARCHAR(32) NOT NULL DEFAULT 'active',
+            last_generated_at DATETIME NULL,
+            metadata_json LONGTEXT NULL,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL,
+            PRIMARY KEY  (id),
+            KEY user_status_next_due (wp_user_id, status, next_due_at),
+            KEY group_id (group_id),
+            KEY status_next_due (status, next_due_at)
         ) $charsetCollate;";
 
         $sql[] = 'CREATE TABLE ' . Tables::prefixed('mood_entries') . " (
@@ -189,6 +238,24 @@ final class Installer
             PRIMARY KEY  (id),
             UNIQUE KEY source_nonce (source_type, source_id, nonce),
             KEY expires_at (expires_at)
+        ) $charsetCollate;";
+
+        $sql[] = 'CREATE TABLE ' . Tables::prefixed('voice_reminders') . " (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            wp_user_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            title VARCHAR(190) NOT NULL,
+            message LONGTEXT NOT NULL,
+            target VARCHAR(190) NULL,
+            scheduled_at DATETIME NULL,
+            status VARCHAR(32) NOT NULL DEFAULT 'scheduled',
+            dedupe_key VARCHAR(190) NULL,
+            sent_at DATETIME NULL,
+            metadata_json LONGTEXT NULL,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL,
+            PRIMARY KEY  (id),
+            KEY user_status_scheduled (wp_user_id, status, scheduled_at),
+            KEY dedupe_key (dedupe_key)
         ) $charsetCollate;";
 
         $sql[] = 'CREATE TABLE ' . Tables::prefixed('notification_log') . " (
@@ -338,5 +405,143 @@ final class Installer
         foreach ($sql as $statement) {
             dbDelta($statement);
         }
+
+        self::ensureSchemaCompatibility();
+    }
+
+    private static function ensureSchemaCompatibility(): void
+    {
+        self::ensureColumn(Tables::prefixed('tasks'), 'group_id', 'BIGINT UNSIGNED NULL');
+        self::ensureColumn(Tables::prefixed('tasks'), 'decay_after_hours', 'DECIMAL(8,2) NULL');
+        self::ensureColumn(Tables::prefixed('tasks'), 'priority', "VARCHAR(16) NOT NULL DEFAULT 'normal'");
+        self::ensureColumn(Tables::prefixed('tasks'), 'source', "VARCHAR(64) NOT NULL DEFAULT 'manual'");
+        self::ensureColumn(Tables::prefixed('tasks'), 'recurrence_key', 'VARCHAR(190) NULL');
+        self::ensureColumn(Tables::prefixed('tasks'), 'metadata_json', 'LONGTEXT NULL');
+        self::ensureColumn(Tables::prefixed('tasks'), 'created_at', 'DATETIME NULL');
+        self::ensureColumn(Tables::prefixed('tasks'), 'updated_at', 'DATETIME NULL');
+        self::ensureColumn(Tables::prefixed('tasks'), 'completed_at', 'DATETIME NULL');
+        self::ensureColumn(Tables::prefixed('task_groups'), 'slug', 'VARCHAR(190) NULL');
+        self::ensureColumn(Tables::prefixed('task_groups'), 'type', "VARCHAR(32) NOT NULL DEFAULT 'custom'");
+        self::ensureColumn(Tables::prefixed('task_groups'), 'notification_condition', "VARCHAR(32) NOT NULL DEFAULT 'none'");
+        self::ensureColumn(Tables::prefixed('task_groups'), 'voice_message', 'LONGTEXT NULL');
+        self::ensureColumn(Tables::prefixed('task_groups'), 'status', "VARCHAR(32) NOT NULL DEFAULT 'active'");
+        self::ensureColumn(Tables::prefixed('task_groups'), 'metadata_json', 'LONGTEXT NULL');
+        self::ensureColumn(Tables::prefixed('task_groups'), 'created_at', 'DATETIME NULL');
+        self::ensureColumn(Tables::prefixed('task_groups'), 'updated_at', 'DATETIME NULL');
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'group_id', 'BIGINT UNSIGNED NULL');
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'priority', "VARCHAR(16) NOT NULL DEFAULT 'normal'");
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'frequency', "VARCHAR(16) NOT NULL DEFAULT 'daily'");
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'interval_count', 'INT NOT NULL DEFAULT 1');
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'next_due_at', 'DATETIME NULL');
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'end_at', 'DATETIME NULL');
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'decay_after_hours', 'DECIMAL(8,2) NULL');
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'seen_at_hours', 'DECIMAL(8,2) NULL');
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'status', "VARCHAR(32) NOT NULL DEFAULT 'active'");
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'last_generated_at', 'DATETIME NULL');
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'metadata_json', 'LONGTEXT NULL');
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'created_at', 'DATETIME NULL');
+        self::ensureColumn(Tables::prefixed('task_recurring_rules'), 'updated_at', 'DATETIME NULL');
+        self::ensureColumn(Tables::prefixed('audit_log'), 'wp_user_id', 'BIGINT UNSIGNED NULL');
+        self::ensureColumn(Tables::prefixed('audit_log'), 'action', "VARCHAR(64) NOT NULL DEFAULT ''");
+        self::ensureColumn(Tables::prefixed('audit_log'), 'object_type', 'VARCHAR(64) NULL');
+        self::ensureColumn(Tables::prefixed('audit_log'), 'object_id', 'BIGINT UNSIGNED NULL');
+        self::ensureColumn(Tables::prefixed('audit_log'), 'details_json', 'LONGTEXT NULL');
+        self::ensureColumn(Tables::prefixed('audit_log'), 'created_at', 'DATETIME NULL');
+        self::modifyColumn(Tables::prefixed('tasks'), 'decay_after_hours', 'DECIMAL(8,2) NULL');
+        self::modifyColumn(Tables::prefixed('task_recurring_rules'), 'decay_after_hours', 'DECIMAL(8,2) NULL');
+    }
+
+    private static function hasCoreTables(): bool
+    {
+        foreach (['tasks', 'task_groups', 'task_recurring_rules', 'audit_log'] as $table) {
+            if (! self::tableExists(Tables::prefixed($table))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static function ensureColumn(string $table, string $column, string $definition): void
+    {
+        global $wpdb;
+
+        if (! self::tableExists($table)) {
+            return;
+        }
+
+        if (self::columnInfo($table, $column) === null) {
+            $wpdb->query('ALTER TABLE `' . esc_sql($table) . '` ADD COLUMN `' . esc_sql($column) . '` ' . $definition);
+        }
+    }
+
+    private static function modifyColumn(string $table, string $column, string $definition): void
+    {
+        global $wpdb;
+
+        if (! self::tableExists($table)) {
+            return;
+        }
+
+        $current = self::columnInfo($table, $column);
+        if (is_array($current) && ! self::columnMatchesDefinition($current, $definition)) {
+            $wpdb->query('ALTER TABLE `' . esc_sql($table) . '` MODIFY COLUMN `' . esc_sql($column) . '` ' . $definition);
+        }
+    }
+
+    private static function tableExists(string $table): bool
+    {
+        global $wpdb;
+
+        static $cache = [];
+
+        if (! array_key_exists($table, $cache)) {
+            $cache[$table] = (string) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table))) === $table;
+        }
+
+        return $cache[$table];
+    }
+
+    private static function columnInfo(string $table, string $column): ?array
+    {
+        global $wpdb;
+
+        static $cache = [];
+
+        if (! self::tableExists($table)) {
+            return null;
+        }
+
+        if (! array_key_exists($table, $cache)) {
+            $cache[$table] = [];
+            $rows = $wpdb->get_results('SHOW COLUMNS FROM `' . esc_sql($table) . '`', ARRAY_A);
+            foreach ((array) $rows as $row) {
+                if (isset($row['Field'])) {
+                    $cache[$table][(string) $row['Field']] = $row;
+                }
+            }
+        }
+
+        return $cache[$table][$column] ?? null;
+    }
+
+    private static function columnMatchesDefinition(array $current, string $definition): bool
+    {
+        $parts = preg_split('/\s+/', strtolower(trim($definition))) ?: [];
+        $expectedType = $parts[0] ?? '';
+        if ($expectedType !== '' && strtolower((string) ($current['Type'] ?? '')) !== $expectedType) {
+            return false;
+        }
+
+        $expectsNotNull = in_array('not', $parts, true) && in_array('null', $parts, true);
+        if ($expectsNotNull && strtoupper((string) ($current['Null'] ?? '')) !== 'NO') {
+            return false;
+        }
+
+        if (! $expectsNotNull && in_array('null', $parts, true) && strtoupper((string) ($current['Null'] ?? '')) !== 'YES') {
+            return false;
+        }
+
+        return true;
     }
 }

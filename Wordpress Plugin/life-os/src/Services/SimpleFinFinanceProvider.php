@@ -186,13 +186,8 @@ final class SimpleFinFinanceProvider implements FinanceProviderInterface
                 'provider' => self::PROVIDER,
                 'setup_url' => self::SIMPLEFIN_CREATE_URL,
                 'due_for_sync' => false,
-                'counts' => [
-                    'accounts' => 0,
-                    'transactions' => 0,
-                    'balance_snapshots' => 0,
-                    'raw_logs' => 0,
-                ],
-                'accounts' => [],
+                'counts' => $this->financeCountsForUser($userId),
+                'accounts' => $this->accountsForUser($userId),
                 'latest_batch' => null,
             ];
         }
@@ -212,7 +207,8 @@ final class SimpleFinFinanceProvider implements FinanceProviderInterface
             'last_error_at' => $connection['last_error_at'] ?: null,
             'due_for_sync' => $this->isSyncDue($connection),
             'next_due_at' => $this->nextDueAt($connection),
-            'counts' => [
+            'counts' => $this->financeCountsForUser($userId),
+            'current_connection_counts' => [
                 'accounts' => (int) $wpdb->get_var($wpdb->prepare(
                     'SELECT COUNT(*) FROM ' . Tables::prefixed('finance_accounts') . ' WHERE provider_connection_id = %d',
                     $connectionId
@@ -231,6 +227,7 @@ final class SimpleFinFinanceProvider implements FinanceProviderInterface
                 )),
             ],
             'accounts' => $this->accountsForConnection($connectionId, 25),
+            'all_accounts' => $this->accountsForUser($userId),
             'latest_batch' => $latestBatch,
         ];
     }
@@ -249,12 +246,13 @@ final class SimpleFinFinanceProvider implements FinanceProviderInterface
                 FROM {$transactionsTable} t
                 INNER JOIN {$connectionsTable} c ON c.id = t.provider_connection_id
                 WHERE c.wp_user_id = %d
-                    AND c.provider IN (%s, %s)
+                    AND (c.provider = %s OR c.provider LIKE %s OR c.provider = %s)
                     AND t.date_posted >= %s
                 ORDER BY COALESCE(t.datetime_posted, CONCAT(t.date_posted, ' 00:00:00')) DESC, t.id DESC
                 LIMIT %d",
                 $userId,
                 self::PROVIDER,
+                self::PROVIDER . '_archive_%',
                 self::CSV_PROVIDER,
                 $since,
                 max(1, min(250, $limit))
@@ -277,6 +275,7 @@ final class SimpleFinFinanceProvider implements FinanceProviderInterface
             'accounts' => $this->accountsForUser($userId),
             'transactions' => array_slice($transactions, 0, 15),
             'category_totals' => $categoryTotals,
+            'period_totals' => $this->financialPeriodTotals($userId),
             'budget_projection' => $this->budgetProjection($categoryTotals),
             'recurring' => $recurring,
             'subscriptions' => $subscriptions,
@@ -325,8 +324,10 @@ final class SimpleFinFinanceProvider implements FinanceProviderInterface
 
         try {
             foreach ($rows as $row) {
-                $accountLabel = trim((string) ($row['account'] ?? ($options['account_name'] ?? 'Manual Import')));
-                $accountId = 'csv:' . md5($accountLabel);
+                $accountLabel = trim((string) ($row['account'] ?? $row['account_name'] ?? ($options['account_name'] ?? 'Manual Import')));
+                $institution = trim((string) ($row['institution'] ?? $row['institution_name'] ?? ($options['institution_name'] ?? 'Manual CSV Import')));
+                $providedAccountId = trim((string) ($row['account_id'] ?? $row['provider_account_id'] ?? ($options['account_id'] ?? '')));
+                $accountId = $providedAccountId !== '' ? 'csv:' . sanitize_key($providedAccountId) : 'csv:' . md5($institution . '|' . $accountLabel);
                 $currency = trim((string) ($row['currency'] ?? ($options['currency_code'] ?? 'USD')));
                 $accountPayload = [
                     'id' => $accountId,
@@ -337,11 +338,13 @@ final class SimpleFinFinanceProvider implements FinanceProviderInterface
                     'balance-date' => null,
                     'extra' => [
                         'source' => 'csv_import',
+                        'institution' => $institution,
+                        'account_state' => sanitize_key((string) ($row['account_state'] ?? $options['account_state'] ?? 'manual')),
                     ],
                 ];
 
                 if (! isset($seenAccounts[$accountId])) {
-                    $this->upsertAccount($connectionId, $accountPayload, ['name' => 'Manual CSV Import']);
+                    $this->upsertAccount($connectionId, $accountPayload, ['name' => $institution]);
                     $seenAccounts[$accountId] = true;
                     $counts['accounts_imported']++;
                 }
@@ -625,8 +628,34 @@ final class SimpleFinFinanceProvider implements FinanceProviderInterface
             return (int) $existingId;
         }
 
+        $matchedId = $this->findMatchingAccountId($connectionId, $row);
+        if ($matchedId > 0) {
+            $wpdb->update($table, $row, ['id' => $matchedId]);
+            return $matchedId;
+        }
+
         $wpdb->insert($table, $row);
         return (int) $wpdb->insert_id;
+    }
+
+    private function findMatchingAccountId(int $connectionId, array $row): int
+    {
+        global $wpdb;
+
+        $accountName = trim((string) ($row['account_name'] ?? ''));
+        $mask = trim((string) ($row['mask'] ?? ''));
+        if ($accountName === '' || $mask === '') {
+            return 0;
+        }
+
+        return (int) $wpdb->get_var(
+            $wpdb->prepare(
+                'SELECT id FROM ' . Tables::prefixed('finance_accounts') . ' WHERE provider_connection_id = %d AND account_name = %s AND mask = %s LIMIT 1',
+                $connectionId,
+                $accountName,
+                $mask
+            )
+        );
     }
 
     private function storeBalanceSnapshot(int $batchId, int $connectionId, array $account): int
@@ -1240,16 +1269,48 @@ final class SimpleFinFinanceProvider implements FinanceProviderInterface
                 FROM {$accountsTable} a
                 INNER JOIN {$connectionsTable} c ON c.id = a.provider_connection_id
                 WHERE c.wp_user_id = %d
-                    AND c.provider IN (%s, %s)
+                    AND (c.provider = %s OR c.provider LIKE %s OR c.provider = %s)
                 ORDER BY a.account_name ASC",
                 $userId,
                 self::PROVIDER,
+                self::PROVIDER . '_archive_%',
                 self::CSV_PROVIDER
             ),
             ARRAY_A
         );
 
         return is_array($rows) ? $rows : [];
+    }
+
+    private function financeCountsForUser(int $userId): array
+    {
+        global $wpdb;
+
+        $connectionsTable = Tables::prefixed('provider_connections');
+        $providerWhere = $wpdb->prepare(
+            "(c.provider = %s OR c.provider LIKE %s OR c.provider = %s)",
+            self::PROVIDER,
+            self::PROVIDER . '_archive_%',
+            self::CSV_PROVIDER
+        );
+
+        $counts = [];
+        foreach ([
+            'accounts' => 'finance_accounts',
+            'transactions' => 'finance_transactions',
+            'balance_snapshots' => 'finance_balance_snapshots',
+            'raw_logs' => 'finance_raw_logs',
+        ] as $key => $tableSuffix) {
+            $table = Tables::prefixed($tableSuffix);
+            $counts[$key] = (int) $wpdb->get_var(
+                $wpdb->prepare(
+                    "SELECT COUNT(*) FROM {$table} f INNER JOIN {$connectionsTable} c ON c.id = f.provider_connection_id WHERE c.wp_user_id = %d AND {$providerWhere}",
+                    $userId
+                )
+            );
+        }
+
+        return $counts;
     }
 
     private function accountsForConnection(int $connectionId, int $limit): array
@@ -1302,6 +1363,89 @@ final class SimpleFinFinanceProvider implements FinanceProviderInterface
         }
 
         return $rows;
+    }
+
+    private function financialPeriodTotals(int $userId): array
+    {
+        global $wpdb;
+
+        $transactionsTable = Tables::prefixed('finance_transactions');
+        $connectionsTable = Tables::prefixed('provider_connections');
+        $yearStart = gmdate('Y-01-01');
+        $periods = [
+            ['key' => 'ytd', 'label' => 'Year to Date', 'since' => $yearStart],
+            ['key' => 'six_months', 'label' => 'Past 6 Months', 'since' => gmdate('Y-m-d', strtotime('-6 months'))],
+            ['key' => 'quarter', 'label' => 'Past Quarter', 'since' => gmdate('Y-m-d', strtotime('-3 months'))],
+            ['key' => 'month', 'label' => 'Past Month', 'since' => gmdate('Y-m-d', strtotime('-1 month'))],
+            ['key' => 'two_weeks', 'label' => 'Past Two Weeks', 'since' => gmdate('Y-m-d', strtotime('-14 days'))],
+            ['key' => 'week', 'label' => 'Past Week', 'since' => gmdate('Y-m-d', strtotime('-7 days'))],
+            ['key' => 'three_days', 'label' => 'Past 3 Days', 'since' => gmdate('Y-m-d', strtotime('-3 days'))],
+            ['key' => 'today', 'label' => 'Today', 'since' => gmdate('Y-m-d')],
+        ];
+        $querySince = min(array_map(static fn (array $period): string => (string) $period['since'], $periods));
+
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT t.*, c.provider
+                FROM {$transactionsTable} t
+                INNER JOIN {$connectionsTable} c ON c.id = t.provider_connection_id
+                WHERE c.wp_user_id = %d
+                    AND (c.provider = %s OR c.provider LIKE %s OR c.provider = %s)
+                    AND t.date_posted >= %s
+                ORDER BY t.date_posted DESC, t.id DESC",
+                $userId,
+                self::PROVIDER,
+                self::PROVIDER . '_archive_%',
+                self::CSV_PROVIDER,
+                $querySince
+            ),
+            ARRAY_A
+        );
+
+        $transactions = is_array($rows) ? array_map([$this, 'decorateTransactionRow'], $rows) : [];
+
+        return array_map(fn (array $period): array => $this->totalForPeriod($transactions, $period), $periods);
+    }
+
+    private function totalForPeriod(array $transactions, array $period): array
+    {
+        $spend = 0.0;
+        $income = 0.0;
+        $categories = [];
+
+        foreach ($transactions as $transaction) {
+            if ((string) ($transaction['date_posted'] ?? '') < (string) $period['since']) {
+                continue;
+            }
+
+            $amount = (float) ($transaction['amount'] ?? 0);
+            if ($amount < 0) {
+                $spend += abs($amount);
+                $category = (string) (($transaction['classification']['local_category'] ?? $transaction['category']) ?: 'uncategorized');
+                $categories[$category] = ($categories[$category] ?? 0.0) + abs($amount);
+            } else {
+                $income += $amount;
+            }
+        }
+
+        arsort($categories);
+
+        return [
+            'key' => (string) $period['key'],
+            'label' => (string) $period['label'],
+            'since' => (string) $period['since'],
+            'spend' => round($spend, 2),
+            'income' => round($income, 2),
+            'net' => round($income - $spend, 2),
+            'categories' => array_map(
+                static fn (string $category, float $amount): array => [
+                    'category' => $category,
+                    'amount' => round($amount, 2),
+                ],
+                array_keys(array_slice($categories, 0, 8, true)),
+                array_values(array_slice($categories, 0, 8, true))
+            ),
+        ];
     }
 
     private function budgetProjection(array $categoryTotals): array

@@ -12,6 +12,7 @@ use LifeOS\Services\HealthImportService;
 use LifeOS\Services\HeartbeatService;
 use LifeOS\Services\MoodService;
 use LifeOS\Services\TaskService;
+use LifeOS\Services\VoiceMonkeyService;
 use LifeOS\Support\Hmac;
 use LifeOS\Support\Options;
 use LifeOS\Support\Response;
@@ -29,7 +30,8 @@ final class RestApi
         private readonly HealthImportService $healthImportService,
         private readonly HeartbeatService $heartbeatService,
         private readonly DiscordOAuthService $discordOAuthService,
-        private readonly FinanceProviderInterface $financeProvider
+        private readonly FinanceProviderInterface $financeProvider,
+        private readonly VoiceMonkeyService $voiceMonkeyService
     ) {
     }
 
@@ -65,6 +67,101 @@ final class RestApi
             [
                 'methods' => 'POST',
                 'callback' => [$this, 'snoozeTask'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/tasks/(?P<id>\d+)/cancel', [
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'cancelTask'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/tasks/bulk', [
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'bulkTasks'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/tasks/(?P<id>\d+)', [
+            [
+                'methods' => ['PUT', 'PATCH'],
+                'callback' => [$this, 'updateTask'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+            [
+                'methods' => 'DELETE',
+                'callback' => [$this, 'deleteTask'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/tasks/recurring', [
+            [
+                'methods' => 'GET',
+                'callback' => [$this, 'listRecurringTasks'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'createRecurringTask'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/tasks/recurring/process', [
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'processRecurringTasks'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/tasks/recurring/bulk', [
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'createRecurringTasks'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/tasks/recurring/bulk/manage', [
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'bulkRecurringTasks'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/tasks/recurring/(?P<id>\d+)', [
+            [
+                'methods' => ['PUT', 'PATCH'],
+                'callback' => [$this, 'updateRecurringTask'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+            [
+                'methods' => 'DELETE',
+                'callback' => [$this, 'deleteRecurringTask'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/tasks/recurring/(?P<id>\d+)/pause', [
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'pauseRecurringTask'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/tasks/recurring/(?P<id>\d+)/resume', [
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'resumeRecurringTask'],
                 'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
             ],
         ]);
@@ -162,6 +259,51 @@ final class RestApi
             ],
         ]);
 
+        register_rest_route('life-os/v1', '/bot/sync', [
+            [
+                'methods' => 'GET',
+                'callback' => [$this, 'botSync'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/bot/voice-monkey/(?P<id>\d+)/sent', [
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'markVoiceMonkeySent'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/bot/voice-monkey/(?P<id>\d+)/failed', [
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'markVoiceMonkeyFailed'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/voice-reminders', [
+            [
+                'methods' => 'GET',
+                'callback' => [$this, 'listVoiceReminders'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'createVoiceReminder'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
+        register_rest_route('life-os/v1', '/voice-reminders/(?P<id>\d+)/sent', [
+            [
+                'methods' => 'POST',
+                'callback' => [$this, 'markVoiceReminderSent'],
+                'permission_callback' => [$this, 'allowSignedOrLoggedIn'],
+            ],
+        ]);
+
         register_rest_route('life-os/v1', '/discord/oauth/callback', [
             [
                 'methods' => 'GET',
@@ -190,9 +332,16 @@ final class RestApi
         $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
         $status = $request->get_param('status');
         $limit = (int) ($request->get_param('limit') ?: 50);
+        $visibleOnly = filter_var($request->get_param('visible_only'), FILTER_VALIDATE_BOOLEAN);
+        if ($visibleOnly) {
+            $this->taskService->processDueRecurringTasks();
+            $this->taskService->decayDueTasks();
+        }
 
         return Response::success([
-            'tasks' => $this->taskService->listTasks($userId, is_string($status) ? $status : null, $limit),
+            'tasks' => $visibleOnly
+                ? $this->taskService->listVisibleFocusTasks($userId, $limit)
+                : $this->taskService->listTasks($userId, is_string($status) ? $status : null, $limit),
         ]);
     }
 
@@ -243,6 +392,254 @@ final class RestApi
         }
 
         return Response::success(['task' => $task]);
+    }
+
+    public function updateTask(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+        $task = $this->taskService->updateTask((int) $request['id'], $userId, (array) $request->get_json_params(), current_user_can('read') ? 'manual' : 'discord_bot');
+
+        if (! $task) {
+            return Response::error('life_os_task_not_found', 'Task not found or not owned by the current user.', 404);
+        }
+
+        return Response::success(['task' => $task]);
+    }
+
+    public function bulkTasks(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $payload = (array) $request->get_json_params();
+        $taskIds = is_array($payload['task_ids'] ?? null) ? array_map('absint', (array) $payload['task_ids']) : [];
+        $action = sanitize_key((string) ($payload['action'] ?? ''));
+
+        if ($taskIds === [] || $action === '') {
+            return Response::error('life_os_invalid_bulk_task_request', 'Bulk task requests require task_ids and an action.', 400);
+        }
+
+        if (! in_array($action, ['complete', 'reactivate', 'uncomplete', 'cancel', 'delete', 'priority', 'group', 'due_at'], true)) {
+            return Response::error('life_os_invalid_bulk_task_action', 'Choose a valid bulk task action.', 400);
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: ($payload['wp_user_id'] ?? 1));
+        $updated = $this->taskService->bulkUpdateTasks($taskIds, $userId, $action, $payload, current_user_can('read') ? 'manual_bulk' : 'discord_bot_bulk');
+
+        return Response::success([
+            'updated' => $updated,
+            'deleted' => $action === 'delete' ? $updated : 0,
+        ]);
+    }
+
+    public function cancelTask(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+        $task = $this->taskService->cancelTask((int) $request['id'], $userId, current_user_can('read') ? 'manual' : 'discord_bot');
+
+        if (! $task) {
+            return Response::error('life_os_task_not_found', 'Task not found or not owned by the current user.', 404);
+        }
+
+        return Response::success(['task' => $task]);
+    }
+
+    public function deleteTask(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+        if (! $this->taskService->deleteTask((int) $request['id'], $userId, current_user_can('read') ? 'manual' : 'discord_bot')) {
+            return Response::error('life_os_task_not_found', 'Task not found or not owned by the current user.', 404);
+        }
+
+        return Response::success(['deleted' => true]);
+    }
+
+    public function listRecurringTasks(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+        $status = $request->get_param('status');
+        $limit = (int) ($request->get_param('limit') ?: 50);
+
+        return Response::success([
+            'recurring_tasks' => $this->taskService->listRecurringTasks($userId, is_string($status) ? $status : null, $limit),
+        ]);
+    }
+
+    public function createRecurringTask(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+        $rule = $this->taskService->createRecurringTask($userId, (array) $request->get_json_params(), current_user_can('read') ? 'manual' : 'discord_bot');
+
+        return Response::success(['recurring_task' => $rule], 201);
+    }
+
+    public function createRecurringTasks(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $payload = (array) $request->get_json_params();
+        $items = is_array($payload['recurring_tasks'] ?? null)
+            ? (array) $payload['recurring_tasks']
+            : (is_array($payload['items'] ?? null) ? (array) $payload['items'] : []);
+
+        if ($items === []) {
+            return Response::error('life_os_invalid_bulk_recurring_task_request', 'Bulk recurring task requests require recurring_tasks or items.', 400);
+        }
+
+        $defaults = is_array($payload['defaults'] ?? null) ? (array) $payload['defaults'] : $payload;
+        unset($defaults['recurring_tasks'], $defaults['items'], $defaults['wp_user_id']);
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: ($payload['wp_user_id'] ?? 1));
+        $result = $this->taskService->createRecurringTasks($userId, $items, $defaults, current_user_can('read') ? 'manual_bulk' : 'discord_bot_bulk');
+
+        return Response::success($result, 201);
+    }
+
+    public function bulkRecurringTasks(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $payload = (array) $request->get_json_params();
+        $rawRuleIds = is_array($payload['rule_ids'] ?? null) ? (array) $payload['rule_ids'] : (is_array($payload['recurring_task_ids'] ?? null) ? (array) $payload['recurring_task_ids'] : []);
+        $ruleIds = array_map('absint', $rawRuleIds);
+        $action = sanitize_key((string) ($payload['action'] ?? ''));
+
+        if ($ruleIds === [] || $action === '') {
+            return Response::error('life_os_invalid_bulk_recurring_task_request', 'Bulk recurring task requests require rule_ids and an action.', 400);
+        }
+
+        if (! in_array($action, ['edit', 'pause', 'resume', 'end', 'delete', 'priority', 'group', 'schedule'], true)) {
+            return Response::error('life_os_invalid_bulk_recurring_task_action', 'Choose a valid bulk recurring task action.', 400);
+        }
+
+        if ($action === 'schedule' && ! $this->hasRecurringScheduleUpdate($payload)) {
+            return Response::error('life_os_invalid_bulk_recurring_schedule', 'Enter at least one schedule field to update.', 400);
+        }
+        if ($action === 'edit' && ! $this->hasRecurringEditUpdate($payload)) {
+            return Response::error('life_os_invalid_bulk_recurring_edit', 'Enter at least one recurring task field to edit.', 400);
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: ($payload['wp_user_id'] ?? 1));
+        $updated = $this->taskService->bulkUpdateRecurringTasks($ruleIds, $userId, $action, $payload, current_user_can('read') ? 'manual_bulk' : 'discord_bot_bulk');
+
+        return Response::success([
+            'updated' => $updated,
+            'deleted' => $action === 'delete' ? $updated : 0,
+        ]);
+    }
+
+    public function updateRecurringTask(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+        $rule = $this->taskService->updateRecurringTask((int) $request['id'], $userId, (array) $request->get_json_params(), current_user_can('read') ? 'manual' : 'discord_bot');
+
+        if (! $rule) {
+            return Response::error('life_os_recurring_task_not_found', 'Recurring task not found or not owned by the current user.', 404);
+        }
+
+        return Response::success(['recurring_task' => $rule]);
+    }
+
+    public function deleteRecurringTask(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+        if (! $this->taskService->deleteRecurringTask((int) $request['id'], $userId, current_user_can('read') ? 'manual' : 'discord_bot')) {
+            return Response::error('life_os_recurring_task_not_found', 'Recurring task not found or not owned by the current user.', 404);
+        }
+
+        return Response::success(['deleted' => true]);
+    }
+
+    public function pauseRecurringTask(WP_REST_Request $request)
+    {
+        return $this->setRecurringTaskStatus($request, 'paused');
+    }
+
+    public function resumeRecurringTask(WP_REST_Request $request)
+    {
+        return $this->setRecurringTaskStatus($request, 'active');
+    }
+
+    public function processRecurringTasks(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        return Response::success([
+            'generated' => $this->taskService->processDueRecurringTasks(),
+        ]);
+    }
+
+    private function setRecurringTaskStatus(WP_REST_Request $request, string $status)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+        $rule = $this->taskService->setRecurringTaskStatus((int) $request['id'], $userId, $status, current_user_can('read') ? 'manual' : 'discord_bot');
+
+        if (! $rule) {
+            return Response::error('life_os_recurring_task_not_found', 'Recurring task not found or not owned by the current user.', 404);
+        }
+
+        return Response::success(['recurring_task' => $rule]);
+    }
+
+    private function hasRecurringScheduleUpdate(array $payload): bool
+    {
+        foreach (['frequency', 'interval_count', 'next_due_at', 'first_due_at', 'due_at', 'end_at', 'seen_at_hours', 'decay_after_hours'] as $key) {
+            if (array_key_exists($key, $payload) && $payload[$key] !== null && $payload[$key] !== '') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function hasRecurringEditUpdate(array $payload): bool
+    {
+        foreach (['title', 'description', 'priority', 'group_id', 'status'] as $key) {
+            if (array_key_exists($key, $payload) && $payload[$key] !== null && $payload[$key] !== '') {
+                return true;
+            }
+        }
+
+        return $this->hasRecurringScheduleUpdate($payload);
     }
 
     public function listMood(WP_REST_Request $request)
@@ -408,13 +805,106 @@ final class RestApi
         return Response::success($this->heartbeatService->handle($payload));
     }
 
+    public function botSync(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+        $this->taskService->processDueRecurringTasks();
+        $this->taskService->enqueueDueVoiceMonkeyAlerts();
+        $this->taskService->queueDueVoiceReminders();
+        $this->taskService->decayDueTasks();
+        $discord = $this->discordOAuthService->connectionSummary($userId);
+        $lastLogin = (string) get_user_meta($userId, 'life_os_last_login_at', true);
+
+        return Response::success([
+            'timezone' => (string) $this->options->get('timezone', 'America/New_York'),
+            'synced_at' => gmdate('c'),
+            'user' => [
+                'wp_user_id' => $userId,
+                'discord_user_id' => is_array($discord) ? (string) ($discord['external_user_id'] ?? '') : '',
+                'last_login_at' => $lastLogin,
+            ],
+            'tasks' => $this->taskService->listTasks($userId, null, 250),
+            'voice_reminders' => $this->taskService->listVoiceReminders($userId, 250),
+            'voice_monkey' => [
+                'config' => $this->voiceMonkeyService->botDeliveryConfig(),
+                'alerts' => $this->voiceMonkeyService->pendingAnnouncementsForBot(100),
+            ],
+        ]);
+    }
+
+    public function markVoiceMonkeySent(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $payload = (array) $request->get_json_params();
+        $marked = $this->voiceMonkeyService->markAnnouncementSentByBot((int) $request['id'], isset($payload['provider_reference']) ? (string) $payload['provider_reference'] : null);
+
+        return Response::success(['marked' => $marked]);
+    }
+
+    public function markVoiceMonkeyFailed(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $payload = (array) $request->get_json_params();
+        $marked = $this->voiceMonkeyService->markAnnouncementFailedByBot((int) $request['id'], (string) ($payload['error'] ?? 'Unknown bot delivery error.'));
+
+        return Response::success(['marked' => $marked]);
+    }
+
+    public function listVoiceReminders(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+
+        return Response::success([
+            'voice_reminders' => $this->taskService->listVoiceReminders($userId, (int) ($request->get_param('limit') ?: 100)),
+        ]);
+    }
+
+    public function createVoiceReminder(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+        $reminder = $this->taskService->createVoiceReminder($userId, (array) $request->get_json_params(), current_user_can('read') ? 'site_message' : 'discord_bot');
+
+        return Response::success(['voice_reminder' => $reminder], 201);
+    }
+
+    public function markVoiceReminderSent(WP_REST_Request $request)
+    {
+        if (($error = $this->requireBotSignatureWhenLoggedOut($request)) !== null) {
+            return $error;
+        }
+
+        $userId = current_user_can('read') ? get_current_user_id() : (int) ($request->get_param('wp_user_id') ?: 1);
+
+        return Response::success([
+            'marked' => $this->taskService->markVoiceReminderSentByBot((int) $request['id'], $userId),
+        ]);
+    }
+
     public function discordCallback(WP_REST_Request $request)
     {
         $code = (string) $request->get_param('code');
         $state = (string) $request->get_param('state');
 
         if ($code === '' || $state === '') {
-            return Response::error('life_os_invalid_callback', 'Missing Discord OAuth code or state. Start from the LIFE OS Connect Discord button, not the raw redirect URI or Discord Developer Portal test link.', 400);
+            return Response::error('life_os_invalid_callback', 'Missing Discord OAuth code or state. Start the Discord connection from the LIFE OS settings Connect Discord button so WordPress can generate the OAuth state.', 400);
         }
 
         $this->discordOAuthService->handleCallback($code, $state);

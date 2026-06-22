@@ -37,5 +37,8 @@ module.exports = {
   lifeOsSharedSecret: required('LIFE_OS_SHARED_SECRET'),
   lifeOsBotId: process.env.LIFE_OS_BOT_ID || 'discord-bot-prod',
   lifeOsWpUserId: Number(process.env.LIFE_OS_WP_USER_ID || '1'),
+  discordUserId: process.env.DISCORD_USER_ID || '',
+  botEventPort: Number(process.env.LIFE_OS_BOT_EVENT_PORT || '0'),
+  memoryPath: process.env.LIFE_OS_MEMORY_PATH || path.resolve(__dirname, '../data/memory.json'),
   loadedEnvPath
 };

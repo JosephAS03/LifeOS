@@ -15,7 +15,10 @@ final class Options
             $saved = [];
         }
 
-        return array_merge(self::defaults(), $saved);
+        $settings = array_merge(self::defaults(), $saved);
+        $settings['timezone'] = 'America/New_York';
+
+        return $settings;
     }
 
     public function get(string $key, mixed $default = null): mixed
@@ -38,6 +41,7 @@ final class Options
             'discord_scopes' => 'identify',
             'discord_auto_join' => '0',
             'bot_shared_secret' => '',
+            'bot_event_webhook_url' => '',
             'health_bridge_secret' => '',
             'google_client_id' => '',
             'google_client_secret' => '',
@@ -54,6 +58,11 @@ final class Options
 
         foreach ($defaults as $key => $default) {
             $value = $input[$key] ?? $default;
+
+            if ($key === 'timezone') {
+                $output[$key] = 'America/New_York';
+                continue;
+            }
 
             if (in_array($key, ['auto_create_feature_pages', 'auto_retire_feature_pages', 'discord_auto_join', 'voice_monkey_enabled'], true)) {
                 $output[$key] = $value ? '1' : '0';

@@ -21,7 +21,7 @@ final class FeatureRegistry
                 'title' => 'LIFE OS Tasks',
                 'slug' => 'life-os-tasks',
                 'shortcode' => '[life_os_tasks]',
-                'description' => 'Pending tasks, quick add, and task completion overview.',
+                'description' => 'Add items and check them by category.',
             ],
             'health' => [
                 'key' => 'health',

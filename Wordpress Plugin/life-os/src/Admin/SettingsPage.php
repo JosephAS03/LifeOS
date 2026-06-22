@@ -32,7 +32,7 @@ final class SettingsPage
         add_menu_page(
             'LIFE OS',
             'LIFE OS',
-            'manage_life_os',
+            'manage_options',
             'life-os',
             [$this, 'render'],
             'dashicons-chart-area',
@@ -51,7 +51,7 @@ final class SettingsPage
 
     public function render(): void
     {
-        if (! current_user_can('manage_life_os')) {
+        if (! $this->canManage()) {
             wp_die('You do not have permission to manage LIFE OS.', 403);
         }
 
@@ -88,6 +88,8 @@ final class SettingsPage
 
         echo '<h2>Overview</h2>';
         echo '<p>Private, timeline-first personal dashboard with signed integrations and a companion Discord bot.</p>';
+        echo '<p><strong>Plugin Version:</strong> ' . esc_html(LIFE_OS_VERSION) . '</p>';
+        echo '<p><a class="button button-primary" href="' . esc_url(admin_url('admin.php?page=life-os-tasks')) . '">Open Task Manager</a></p>';
         echo '<p><strong>Project Repo:</strong> <a href="' . esc_url(LIFE_OS_GITHUB_REPO_URL) . '" target="_blank" rel="noreferrer noopener">' . esc_html(LIFE_OS_GITHUB_REPO_URL) . '</a><br><small>Plugin updates are sourced from GitHub Releases when a release includes a plugin ZIP asset.</small></p>';
 
         echo '<h2>Connections</h2>';
@@ -151,7 +153,8 @@ final class SettingsPage
 
         echo '<h2>Quick Stats</h2>';
         echo '<table class="widefat striped" style="max-width:900px"><tbody>';
-        echo '<tr><th>Tasks</th><td>' . (int) $this->countRows('tasks') . '</td></tr>';
+        echo '<tr><th>Tasks</th><td>' . (int) $this->countRows('tasks') . ' <a class="button button-small" href="' . esc_url(admin_url('admin.php?page=life-os-tasks')) . '">Manage Tasks</a></td></tr>';
+        echo '<tr><th>Recurring task rules</th><td>' . (int) $this->countRows('task_recurring_rules') . '</td></tr>';
         echo '<tr><th>Mood entries</th><td>' . (int) $this->countRows('mood_entries') . '</td></tr>';
         echo '<tr><th>Health records</th><td>' . (int) $this->countRows('health_records') . '</td></tr>';
         echo '<tr><th>Timeline items</th><td>' . (int) $this->countRows('timeline_items') . '</td></tr>';
@@ -166,6 +169,7 @@ final class SettingsPage
         $this->checkboxRow('auto_create_feature_pages', 'Auto Create Feature Pages', $settings['auto_create_feature_pages'] === '1');
         $this->checkboxRow('auto_retire_feature_pages', 'Auto Retire Old Feature Pages', $settings['auto_retire_feature_pages'] === '1');
         $this->textRow('bot_shared_secret', 'Bot Shared Secret', $settings['bot_shared_secret']);
+        $this->textRow('bot_event_webhook_url', 'Bot Event Webhook URL', $settings['bot_event_webhook_url']);
         $this->textRow('health_bridge_secret', 'Health Bridge Secret', $settings['health_bridge_secret']);
         $this->textRow('discord_client_id', 'Discord Client ID', $settings['discord_client_id']);
         $this->textRow('discord_client_secret', 'Discord Client Secret', $settings['discord_client_secret']);
@@ -194,9 +198,14 @@ final class SettingsPage
         echo '</div>';
     }
 
+    private function canManage(): bool
+    {
+        return current_user_can('manage_life_os') || current_user_can('manage_options');
+    }
+
     public function handleVoiceMonkeyTest(): void
     {
-        if (! current_user_can('manage_life_os')) {
+        if (! $this->canManage()) {
             wp_die('You do not have permission to test Voice Monkey.', 403);
         }
 

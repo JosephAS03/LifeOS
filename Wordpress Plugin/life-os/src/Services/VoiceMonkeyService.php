@@ -23,6 +23,11 @@ final class VoiceMonkeyService
         return $this->token() !== '' && $this->defaultTarget() !== '';
     }
 
+    public function ready(): bool
+    {
+        return (string) $this->options->get('voice_monkey_enabled', '0') === '1' && $this->configured();
+    }
+
     public function sendTestAnnouncement(?string $message = null): array
     {
         if (! $this->configured()) {
@@ -99,6 +104,20 @@ final class VoiceMonkeyService
                     ['%d']
                 );
 
+                if (($metadata['source_type'] ?? '') === 'voice_reminder' && ! empty($metadata['voice_reminder_id'])) {
+                    $wpdb->update(
+                        Tables::prefixed('voice_reminders'),
+                        [
+                            'status' => 'sent',
+                            'sent_at' => gmdate('Y-m-d H:i:s'),
+                            'updated_at' => gmdate('Y-m-d H:i:s'),
+                        ],
+                        ['id' => (int) $metadata['voice_reminder_id']],
+                        ['%s', '%s', '%s'],
+                        ['%d']
+                    );
+                }
+
                 $this->auditLogService->record('voice_monkey_notification_sent', 'notification', (int) $row['id'], [
                     'target' => (string) ($metadata['target'] ?? $this->defaultTarget()),
                     'title' => (string) $row['title'],
@@ -128,6 +147,105 @@ final class VoiceMonkeyService
             'queued' => $queued,
             'sent' => $sent,
             'failed' => $failed,
+        ];
+    }
+
+    public function pendingAnnouncementsForBot(int $limit = 50): array
+    {
+        global $wpdb;
+
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT * FROM " . Tables::prefixed('notification_log') . " WHERE channel = 'voice_monkey' AND status IN ('queued', 'retry') ORDER BY created_at ASC LIMIT %d",
+                max(1, min(100, $limit))
+            ),
+            ARRAY_A
+        );
+
+        return array_map(function (array $row): array {
+            $metadata = is_string($row['metadata_json'] ?? null) ? json_decode((string) $row['metadata_json'], true) : [];
+            if (! is_array($metadata)) {
+                $metadata = [];
+            }
+
+            return [
+                'id' => (int) $row['id'],
+                'wp_user_id' => (int) $row['wp_user_id'],
+                'alert_type' => (string) $row['alert_type'],
+                'status' => (string) $row['status'],
+                'title' => (string) $row['title'],
+                'message' => (string) ($row['message'] ?: $row['title']),
+                'target' => (string) ($metadata['target'] ?? $this->defaultTarget()),
+                'dedupe_key' => (string) ($row['dedupe_key'] ?? ''),
+                'scheduled_for' => (string) ($metadata['scheduled_for'] ?? gmdate('c', strtotime((string) $row['created_at'] . ' UTC') ?: time())),
+                'metadata' => $metadata,
+                'created_at' => (string) $row['created_at'],
+            ];
+        }, is_array($rows) ? $rows : []);
+    }
+
+    public function markAnnouncementSentByBot(int $notificationId, ?string $providerReference = null): bool
+    {
+        global $wpdb;
+
+        $row = $this->notificationRow($notificationId);
+        if (! $row) {
+            return false;
+        }
+
+        $updated = $wpdb->update(
+            Tables::prefixed('notification_log'),
+            [
+                'status' => 'sent',
+                'provider_reference' => $providerReference ? sanitize_text_field($providerReference) : null,
+            ],
+            ['id' => $notificationId],
+            ['%s', '%s'],
+            ['%d']
+        );
+
+        $this->markVoiceReminderFromNotification($row, 'sent');
+
+        return $updated !== false;
+    }
+
+    public function markAnnouncementFailedByBot(int $notificationId, string $error): bool
+    {
+        global $wpdb;
+
+        $row = $this->notificationRow($notificationId);
+        if (! $row) {
+            return false;
+        }
+
+        $metadata = is_string($row['metadata_json'] ?? null) ? json_decode((string) $row['metadata_json'], true) : [];
+        if (! is_array($metadata)) {
+            $metadata = [];
+        }
+
+        $metadata['last_error'] = sanitize_text_field($error);
+        $metadata['last_attempt_at'] = gmdate('c');
+        $updated = $wpdb->update(
+            Tables::prefixed('notification_log'),
+            [
+                'status' => 'failed',
+                'metadata_json' => wp_json_encode($metadata),
+            ],
+            ['id' => $notificationId],
+            ['%s', '%s'],
+            ['%d']
+        );
+
+        return $updated !== false;
+    }
+
+    public function botDeliveryConfig(): array
+    {
+        return [
+            'enabled' => (string) $this->options->get('voice_monkey_enabled', '0') === '1',
+            'configured' => $this->configured(),
+            'token' => $this->token(),
+            'default_target' => $this->defaultTarget(),
         ];
     }
 
@@ -172,5 +290,39 @@ final class VoiceMonkeyService
     private function defaultTarget(): string
     {
         return trim((string) $this->options->get('voice_monkey_default_target', ''));
+    }
+
+    private function notificationRow(int $notificationId): ?array
+    {
+        global $wpdb;
+
+        $row = $wpdb->get_row(
+            $wpdb->prepare("SELECT * FROM " . Tables::prefixed('notification_log') . ' WHERE id = %d LIMIT 1', $notificationId),
+            ARRAY_A
+        );
+
+        return is_array($row) ? $row : null;
+    }
+
+    private function markVoiceReminderFromNotification(array $row, string $status): void
+    {
+        global $wpdb;
+
+        $metadata = is_string($row['metadata_json'] ?? null) ? json_decode((string) $row['metadata_json'], true) : [];
+        if (! is_array($metadata) || ($metadata['source_type'] ?? '') !== 'voice_reminder' || empty($metadata['voice_reminder_id'])) {
+            return;
+        }
+
+        $wpdb->update(
+            Tables::prefixed('voice_reminders'),
+            [
+                'status' => $status,
+                'sent_at' => $status === 'sent' ? gmdate('Y-m-d H:i:s') : null,
+                'updated_at' => gmdate('Y-m-d H:i:s'),
+            ],
+            ['id' => (int) $metadata['voice_reminder_id']],
+            ['%s', '%s', '%s'],
+            ['%d']
+        );
     }
 }
