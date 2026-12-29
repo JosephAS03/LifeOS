@@ -146,18 +146,72 @@ async function testIntegration(id){
     if(page==='settings'&&data)render();
   }
 }
+function updateBlocker(g){
+  if(data.preview)return 'Install is disabled in preview.';
+  if(g.install_blocked)return g.install_blocked;
+  if(g.available&&!g.package_ready)return 'The latest release has no verified Wispbyte package.';
+  return '';
+}
+function confirmUpdate(){
+  const g=data.github,version=g.latest;
+  if(!g.available||!g.package_ready||g.error||g.checking||g.installing||updateBlocker(g))return;
+  const form=$('#editor');
+  form.innerHTML=`<h2>Install LifeOS v${esc(version)}?</h2>
+    <p class="update-note">LifeOS will download this release from ${esc(g.repo)}, restart, and sign you out. Your data and settings will be kept.</p>
+    <div class="actions"><button type="button" data-action="close" autofocus>Cancel</button>
+    <button class="primary">${icon('download')}Install and restart</button></div>`;
+  form.onsubmit=e=>{e.preventDefault();installUpdate(version);};
+  $('dialog').showModal();
+}
+async function installUpdate(version){
+  busy++;seq++;
+  const dialog=$('dialog'),form=$('#editor');
+  form.onsubmit=e=>e.preventDefault();
+  form.innerHTML='<h2>Installing LifeOS v'+esc(version)+'</h2><p role="status">Downloading and verifying the update...</p>';
+  const keepOpen=e=>e.preventDefault();
+  dialog.addEventListener('cancel',keepOpen);
+  try{
+    await api('updates/install',{version,confirm:true});
+    $('#editor p').textContent='Restarting LifeOS...';
+    for(let attempt=0;attempt<40;attempt++){
+      await new Promise(done=>setTimeout(done,1000));
+      try{
+        const r=await fetch('/version',{cache:'no-store',signal:AbortSignal.timeout(2500)});
+        if(r.ok&&(await r.text()).trim()===version){location.reload();return;}
+      }catch{/* The server may be between processes. */}
+    }
+    throw Error('Restart not confirmed. Refresh the page and check the Wispbyte console.');
+  }catch(error){
+    dialog.close();
+    if(data){
+      toast(error.message);
+      await refresh().catch(()=>{});
+    }
+  }finally{
+    dialog.removeEventListener('cancel',keepOpen);
+    busy--;
+  }
+}
 function system(){
   const g=data.github, url='https://github.com/'+esc(g.repo);
+  const blocker=updateBlocker(g);
+  const ready=g.available&&g.package_ready&&!blocker&&!g.error&&!g.checking&&!g.installing;
   return title('System')+`<section class="system">
     <h2>${icon('radio')} Notifications</h2>
     ${integration('discord','Discord','message-square',data.discord)}
     ${integration('voice-monkey','Voice Monkey','send',data.voice_monkey?'Configured':'Not configured')}
-    <div class="heading"><h2>${icon('github')} GitHub updates</h2>${btn('check','refresh-cw',g.checking?'Checking...':'Check now','primary')}</div>
+    <div class="heading"><h2>${icon('github')} GitHub updates</h2>
+      <div class="actions">
+        ${btn('check','refresh-cw',g.checking?'Checking...':'Check now')}
+        <button type="button" class="primary" data-action="install" ${ready?'':'disabled'}>${icon('download')}${g.installing?'Installing...':'Install update'}</button>
+      </div>
+    </div>
+    ${blocker?'<p class="muted">'+esc(blocker)+'</p>':''}
     <dl><dt>Repository</dt><dd><a href="${url}" target="_blank" rel="noopener">${esc(g.repo)} ${icon('arrow-up-right')}</a></dd>
     <dt>Installed</dt><dd>v${esc(g.installed)}</dd>
     <dt>Latest release</dt><dd><a href="${url}/releases/latest" target="_blank" rel="noopener">${g.latest?'v'+esc(g.latest):'View releases'} ${icon('arrow-up-right')}</a></dd>
     <dt>Automatic check</dt><dd>Every 5 minutes</dd><dt>Last checked</dt><dd>${g.checked?stamp(g.checked,{dateStyle:'medium',timeStyle:'medium'}):'Pending'}</dd>
-    <dt>Status</dt><dd>${esc(g.error || (g.checking?'Checking...':g.available?'Update available':g.latest?'Up to date':'Pending'))}</dd></dl>
+    <dt>Status</dt><dd>${esc(g.error || (g.installing?'Installing...':g.checking?'Checking...':g.available?'Update available':g.latest?'Up to date':'Pending'))}</dd></dl>
     <h2>${icon('server')} Console</h2>
     <dl><dt>Time zone</dt><dd>${esc(data.zone)}</dd>
     <dt>Storage</dt><dd>SQLite${data.preview?' (local preview)':''}</dd><dt>SimpleFIN</dt><dd>${data.simplefin?'Configured':'Not configured'}</dd></dl></section>`;
@@ -299,6 +353,7 @@ document.addEventListener('click',async e=>{
   if(b.dataset.sort){direction=sort===b.dataset.sort?-direction:1;sort=b.dataset.sort;render();return;}
   const action=b.dataset.action;
   if(!action)return;
+  if(action==='install')return confirmUpdate();
   if(action==='close')return $('dialog').close();
   if(['add','edit'].includes(action))return openEditor(action==='edit',b.title);
   const ids=[...selected];

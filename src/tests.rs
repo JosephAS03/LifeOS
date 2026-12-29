@@ -46,6 +46,44 @@ async fn request(app: &Router, path: &str, cookie: &str, body: Value) -> (u16, S
 }
 
 #[tokio::test]
+async fn install_requires_auth_confirmation_and_an_available_release() {
+    let mut state = app();
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("tester".into(), db::now() + 120);
+    let preview = web::router(state.clone());
+    let path = "updates/install";
+    let cookie = "lifeos=tester";
+    let request_body = json!({"confirm":true,"version":"1.0.4"});
+    assert_eq!(
+        request(&preview, path, "", request_body.clone()).await.0,
+        401
+    );
+    assert_eq!(
+        request(&preview, path, cookie, request_body.clone())
+            .await
+            .0,
+        403
+    );
+    state.preview = false;
+    let app = web::router(state);
+    assert_eq!(
+        request(
+            &app,
+            path,
+            cookie,
+            json!({"confirm":false,"version":"1.0.4"})
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(request(&app, path, cookie, request_body).await.0, 400);
+}
+
+#[tokio::test]
 async fn integration_tests_are_private_and_use_configured_destinations() -> Result<()> {
     use axum::{routing::post, Json};
     let mut state = app();

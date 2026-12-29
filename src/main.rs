@@ -22,6 +22,10 @@ fn setting(name: &str) -> Option<String> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if args == ["--version"] {
+        println!("LifeOS {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let preview = args.first().is_some_and(|s| s == "--preview");
     if !preview {
         dotenvy::dotenv().ok();
@@ -99,7 +103,7 @@ async fn main() -> Result<()> {
     };
     let updates = updates::Updates::new(
         http.clone(),
-        setting("LIFE_OS_REPO").unwrap_or_else(|| "JosephAS03/LifeOS".into()),
+        setting("LIFE_OS_REPO").unwrap_or_else(|| updates::REPO.into()),
         if preview {
             None
         } else {
@@ -123,6 +127,7 @@ async fn main() -> Result<()> {
         secure: public && setting("LIFE_OS_ALLOW_HTTP").as_deref() != Some("1"),
         http: http.clone(),
     };
+    let restart = updates.restart.clone();
     tokio::spawn(updates.schedule());
     if !preview {
         tokio::spawn(bot.clone().gateway(db.clone()));
@@ -155,6 +160,20 @@ async fn main() -> Result<()> {
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     });
-    axum::serve(listener, web::router(app)).await?;
+    // Resolve the original filename before Linux marks the old inode as deleted.
+    #[cfg(target_os = "linux")]
+    let exe = env::current_exe()?;
+    axum::serve(listener, web::router(app))
+        .with_graceful_shutdown(async move { restart.notified().await })
+        .await?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let failure = std::process::Command::new(&exe).args(&args).exec();
+        eprintln!("[updates] Restart failed: {failure}. Restoring previous executable.");
+        std::fs::rename(exe.with_file_name("lifeos.previous"), &exe)?;
+        return Err(std::process::Command::new(exe).args(&args).exec().into());
+    }
+    #[cfg(not(target_os = "linux"))]
     Ok(())
 }

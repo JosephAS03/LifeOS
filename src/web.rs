@@ -263,6 +263,29 @@ async fn update(State(app): State<App>) -> Api {
         .await
         .context("Update check interrupted")?)))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallRequest {
+    version: String,
+    confirm: bool,
+}
+async fn install(State(app): State<App>, Json(input): Json<InstallRequest>) -> Api {
+    if app.preview || !input.confirm {
+        return Err(Failure(
+            StatusCode::FORBIDDEN,
+            "Installation requires confirmation on the live server.".into(),
+        ));
+    }
+    // Finish activation even if the client disconnects. Axum drains the reply before exec.
+    tokio::spawn(async move {
+        app.updates.install(&input.version).await?;
+        app.updates.restart.notify_one();
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("Update interrupted.")??;
+    Ok(Json(json!({"restarting":true})))
+}
 async fn edit(
     State(app): State<App>,
     Path((kind, action)): Path<(String, String)>,
@@ -347,6 +370,7 @@ pub fn router(app: App) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/state", get(state))
         .route("/api/updates/check", post(update))
+        .route("/api/updates/install", post(install))
         .route("/api/integrations/{service}/test", post(test_integration))
         .route("/api/finance/sync", post(sync))
         .route("/api/{kind}/{action}", post(edit))
@@ -355,6 +379,7 @@ pub fn router(app: App) -> Router {
     Router::new().merge(api)
         .route("/health/import",post(bridge))
         .route("/healthz",get(||async{"ok"}))
+        .route("/version",get(||async{env!("CARGO_PKG_VERSION")}))
         .route("/",get(||async{Html(include_str!("../web/index.html"))}))
         .route("/lake.jpg",get(||async{([(header::CONTENT_TYPE,"image/jpeg")],include_bytes!("../web/lake.jpg").as_slice())}))
         .route("/app.js",get(||async{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../web/app.js"))}))

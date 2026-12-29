@@ -16,4 +16,5 @@ Desktop.ini
 *.exe
 /release/lifeos
 /release/lifeos-[0-9]*
+/release/lifeos-live
 

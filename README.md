@@ -31,7 +31,11 @@ Set `DISCORD_TOKEN` and `DISCORD_USER_ID` (the owner's numeric Discord ID, not t
 
 **System > Check now** and the five-minute background job both query the latest published [GitHub release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release), starting immediately on boot. Set `LIFE_OS_REPO=owner/repository` to override `JosephAS03/LifeOS`. For private releases provide a server-only `GITHUB_TOKEN` with read access to repository contents. A 404 can mean no release or no access. A commit to main is not a release.
 
-To publish, bump the version in Cargo.toml, refresh Cargo.lock, commit the code and workflow, then push a matching tag such as `v1.0.1`. GitHub Actions tests the code and publishes a Linux musl ZIP and checksums. Checks never download or execute new code. To upgrade, back up, stop, replace the binary from a verified release, and start again.
+**System > Install update** is available starting in 1.0.3. The button enables for a newer stable release with a compatible package on Linux x86-64. The five-minute checks never install anything. Back up your data, confirm the version in the dialog, and sign in again after the restart. Versions through 1.0.2 need one manual upgrade. Use a stable, writable filename such as `lifeos-live` for the executable in your startup command.
+
+Only the configured official repository `JosephAS03/LifeOS` is eligible. The installer trusts its release publishers. It verifies the ZIP against the GitHub API's SHA-256 digest (not an independent signature), extracts only the root executable, checks its reported version, saves the current executable as `lifeos.previous`, and atomically replaces the running file before restarting. If launch fails, the previous executable is restored. If the new process starts but then fails, stop the server and restore `lifeos.previous` under the startup filename. Keep a separate data backup for schema changes.
+
+To publish, bump the version in Cargo.toml, refresh Cargo.lock, commit the code and workflow, then push a matching tag such as `v1.0.4`. GitHub Actions tests the code and publishes a Linux musl ZIP and checksums.
 
 ## Health and finance
 

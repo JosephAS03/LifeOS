@@ -101,6 +101,10 @@ th svg{height:14px;width:14px}
 th:not([aria-sort=none]) button{color:var(--green)}
 tr:hover td{background:#fafbfa}
 .system{max-width:720px}
+#editor h2+p[role=status]{padding-top:14px}
+#editor .update-note{margin:16px 0 22px;color:var(--muted)}
+#editor .update-note+.actions{justify-content:flex-end}
+#editor .actions .primary{width:auto;min-height:38px;margin:0}
 .finance-status{padding:12px 0;margin-bottom:16px;border-block:1px solid var(--rule);font-size:14px}
 .finance-status time{margin-left:10px}
 .finance-status p{margin-top:4px}
