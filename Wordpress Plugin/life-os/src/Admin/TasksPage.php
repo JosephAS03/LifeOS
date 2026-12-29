@@ -35,6 +35,7 @@ final class TasksPage
         add_action('admin_post_life_os_admin_recurring_pause', [$this, 'handleRecurringPause']);
         add_action('admin_post_life_os_admin_recurring_resume', [$this, 'handleRecurringResume']);
         add_action('admin_post_life_os_admin_recurring_delete', [$this, 'handleRecurringDelete']);
+        add_action('admin_post_life_os_admin_recurring_clear_all', [$this, 'handleRecurringClearAll']);
         add_action('admin_post_life_os_admin_recurring_process', [$this, 'handleRecurringProcess']);
         add_action('admin_post_life_os_admin_voice_reminder_create', [$this, 'handleVoiceReminderCreate']);
         add_action('admin_post_life_os_admin_voice_reminder_cancel', [$this, 'handleVoiceReminderCancel']);
@@ -143,7 +144,7 @@ document.addEventListener("DOMContentLoaded",function(){
             echo '<td>' . esc_html($this->formatDate((string) ($task['due_at'] ?? ''))) . '</td>';
             echo '<td>' . esc_html($this->formatDecay($task)) . '</td>';
             echo '<td>' . esc_html(ucfirst((string) ($task['priority'] ?? 'normal'))) . '</td>';
-            echo '<td>' . esc_html(ucfirst((string) $task['status'])) . '</td>';
+            echo '<td>' . esc_html($this->taskStatusLabel($task)) . '</td>';
             echo '<td>' . $this->taskActionLinks($task) . '</td>';
             echo '</tr>';
         }
@@ -222,7 +223,16 @@ document.addEventListener("DOMContentLoaded",function(){
         $this->bulkRecurringManageForm($groups, $recurring !== [] || $recentBulk !== []);
         $this->renderRecentlyBulkCreatedRecurring($recentBulk);
 
-        echo '<p><a class="button button-secondary" href="' . esc_url(wp_nonce_url(admin_url('admin-post.php?action=life_os_admin_recurring_process'), 'life_os_admin_recurring_process')) . '">Generate Seen Recurring Tasks Now</a></p>';
+        echo '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0 16px">';
+        echo '<a class="button button-secondary" href="' . esc_url(wp_nonce_url(admin_url('admin-post.php?action=life_os_admin_recurring_process'), 'life_os_admin_recurring_process')) . '">Generate Seen Recurring Tasks Now</a>';
+        if ($recurring !== []) {
+            echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="display:inline" onsubmit="return confirm(\'Clear ALL recurring task rules? Generated tasks that already exist will remain.\');">';
+            wp_nonce_field('life_os_admin_recurring_clear_all');
+            echo '<input type="hidden" name="action" value="life_os_admin_recurring_clear_all" />';
+            submit_button('Clear All Recurring Tasks', 'delete', 'submit', false);
+            echo '</form>';
+        }
+        echo '</div>';
 
         if ($recurring === []) {
             echo '<p>No recurring task rules yet.</p>';
@@ -790,6 +800,17 @@ document.addEventListener("DOMContentLoaded",function(){
         $this->redirect('recurring_deleted', '', 'recurring');
     }
 
+    public function handleRecurringClearAll(): void
+    {
+        $this->requireAdmin();
+        check_admin_referer('life_os_admin_recurring_clear_all');
+
+        $deleted = $this->taskService->deleteAllRecurringTasks(get_current_user_id(), 'admin_clear_all');
+        delete_transient('life_os_recent_bulk_recurring_' . get_current_user_id());
+
+        $this->redirect('recurring_cleared', $deleted . ' recurring task rule(s) cleared.', 'recurring');
+    }
+
     public function handleRecurringProcess(): void
     {
         $this->requireAdmin();
@@ -993,6 +1014,7 @@ document.addEventListener("DOMContentLoaded",function(){
             'recurring_paused' => 'Recurring task rule paused.',
             'recurring_resumed' => 'Recurring task rule resumed.',
             'recurring_deleted' => 'Recurring task rule deleted.',
+            'recurring_cleared' => isset($_GET['life_os_message']) ? sanitize_text_field(wp_unslash((string) $_GET['life_os_message'])) : 'Recurring task rules cleared.',
             'recurring_processed' => isset($_GET['life_os_message']) ? sanitize_text_field(wp_unslash((string) $_GET['life_os_message'])) : 'Recurring tasks processed.',
             'voice_reminder_created' => 'Voice reminder scheduled.',
             'voice_reminder_cancelled' => 'Voice reminder cancelled.',
@@ -1010,7 +1032,7 @@ document.addEventListener("DOMContentLoaded",function(){
 
     private function completeTaskForm(array $task): string
     {
-        if ((string) ($task['status'] ?? '') !== 'pending') {
+        if (! $this->taskService->isTaskVisible($task) || ! $this->taskService->isTaskIncomplete($task)) {
             return '&mdash;';
         }
 
@@ -1030,15 +1052,24 @@ document.addEventListener("DOMContentLoaded",function(){
         $taskId = (int) $task['id'];
         $links = [];
         $links[] = '<a class="button button-small" href="' . esc_url(add_query_arg(['page' => 'life-os-tasks', 'tab' => 'tasks', 'edit_task' => $taskId], admin_url('admin.php'))) . '">Edit</a>';
-        if ((string) ($task['status'] ?? '') === 'pending') {
+        if ((string) ($task['status'] ?? '') !== 'cancelled' && $this->taskService->isTaskVisible($task)) {
             $links[] = '<a class="button button-small" href="' . esc_url(wp_nonce_url(admin_url('admin-post.php?action=life_os_admin_task_cancel&task_id=' . $taskId), 'life_os_admin_task_cancel_' . $taskId)) . '">Cancel</a>';
         }
-        if (in_array((string) ($task['status'] ?? ''), ['decayed', 'completed', 'cancelled'], true)) {
+        if ((string) ($task['status'] ?? '') === 'cancelled' || ! $this->taskService->isTaskVisible($task) || $this->taskService->isTaskComplete($task)) {
             $links[] = '<a class="button button-small" href="' . esc_url(wp_nonce_url(admin_url('admin-post.php?action=life_os_admin_task_reactivate&task_id=' . $taskId), 'life_os_admin_task_reactivate_' . $taskId)) . '">Reactivate</a>';
         }
         $links[] = '<a class="button button-small" href="' . esc_url(wp_nonce_url(admin_url('admin-post.php?action=life_os_admin_task_delete&task_id=' . $taskId), 'life_os_admin_task_delete_' . $taskId)) . '" onclick="return confirm(\'Delete this task?\');">Delete</a>';
 
         return implode(' ', $links);
+    }
+
+    private function taskStatusLabel(array $task): string
+    {
+        if ((string) ($task['status'] ?? '') === 'cancelled') {
+            return 'Cancelled';
+        }
+
+        return ucfirst($this->taskService->taskCompletionStatus($task)) . ' / ' . ucfirst($this->taskService->taskVisibilityStatus($task));
     }
 
     private function recurringActionLinks(array $rule): string

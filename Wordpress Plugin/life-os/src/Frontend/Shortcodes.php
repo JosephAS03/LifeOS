@@ -164,11 +164,12 @@ final class Shortcodes
 
         $sections = [];
         $sections[] = $this->renderNotices();
+        $sections[] = '<div class="life-os-ajax-notice" data-life-os-ajax-notice role="status" aria-live="polite"></div>';
         $sections[] = $this->taskFormPanel($groups);
         $sections[] = $this->taskCategoriesPanel($groups, $visibleTasks);
 
         $html = $this->styles();
-        $html .= '<div class="life-os-shell life-os-tasks-only" data-life-os-ui="tasks-checkbox-0.2.13" data-life-os-ajax-url="' . esc_url(admin_url('admin-ajax.php')) . '" data-life-os-create-nonce="' . esc_attr(wp_create_nonce('life_os_front_task_create_ajax')) . '" data-life-os-task-nonce="' . esc_attr(wp_create_nonce('life_os_front_task_toggle')) . '" data-life-os-category-nonce="' . esc_attr(wp_create_nonce('life_os_front_task_group_toggle')) . '">';
+        $html .= '<div class="life-os-shell life-os-tasks-only" data-life-os-ui="tasks-checkbox-0.2.14" data-life-os-ajax-url="' . esc_url(admin_url('admin-ajax.php')) . '" data-life-os-create-nonce="' . esc_attr(wp_create_nonce('life_os_front_task_create_ajax')) . '" data-life-os-task-nonce="' . esc_attr(wp_create_nonce('life_os_front_task_toggle')) . '" data-life-os-category-nonce="' . esc_attr(wp_create_nonce('life_os_front_task_group_toggle')) . '">';
         foreach ($sections as $section) {
             if ($section !== '') {
                 $html .= $section;
@@ -959,6 +960,35 @@ final class Shortcodes
         return '<article class="life-os-now-card"><span class="life-os-now-label">' . esc_html($label) . '</span><strong class="life-os-now-value" data-life-os-now-field="' . esc_attr($field) . '">' . esc_html($value) . '</strong><small class="life-os-now-caption">' . esc_html($caption) . '</small></article>';
     }
 
+    private function frontendTaskChecklistData(int $userId): array
+    {
+        $this->taskService->processDueRecurringTasks();
+        $this->taskService->decayDueTasks();
+
+        $groups = $this->taskService->listTaskGroups($userId, 100);
+        $tasks = $this->taskService->listChecklistTasks($userId, 500);
+        $visibleTasks = array_values(array_filter($tasks, fn (array $task): bool => $this->isFrontendVisibleTask($task)));
+
+        return [$groups, $visibleTasks];
+    }
+
+    private function sendFrontendTaskBoard(int $userId, string $message, array $extra = []): never
+    {
+        [$groups, $visibleTasks] = $this->frontendTaskChecklistData($userId);
+
+        wp_send_json_success(array_merge([
+            'message' => $message,
+            'board_html' => $this->taskCategoriesPanel($groups, $visibleTasks),
+        ], $extra));
+    }
+
+    private function ajaxBoolean(string $key): bool
+    {
+        $raw = isset($_POST[$key]) ? strtolower(trim((string) wp_unslash($_POST[$key]))) : '';
+
+        return in_array($raw, ['1', 'true', 'yes', 'on', 'completed', 'checked'], true);
+    }
+
     private function taskCategoriesPanel(array $groups, array $tasks): string
     {
         $tasksByGroup = [];
@@ -999,8 +1029,8 @@ final class Shortcodes
 
     private function taskCategorySection(string $name, int $groupId, array $tasks, bool $canToggleCategory): string
     {
-        $pending = count(array_filter($tasks, static fn (array $task): bool => (string) ($task['status'] ?? '') === 'pending'));
-        $isChecked = $tasks !== [] && $pending === 0;
+        $incomplete = count(array_filter($tasks, fn (array $task): bool => ! $this->taskService->isTaskComplete($task)));
+        $isChecked = $tasks !== [] && $incomplete === 0;
 
         $html = '<article class="life-os-task-category">';
         $html .= '<header class="life-os-task-category-header">';
@@ -1022,7 +1052,7 @@ final class Shortcodes
         $nonce = 'life_os_front_task_group_' . ($isChecked ? 'reactivate' : 'complete') . '_' . $groupId;
         $label = $isChecked ? 'Uncheck category ' . $name : 'Check off category ' . $name;
 
-        $html = '<form class="life-os-check-form" method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+        $html = '<form class="life-os-check-form" method="post" action="' . esc_url(admin_url('admin-post.php')) . '" data-life-os-category-form data-life-os-group-id="' . esc_attr((string) $groupId) . '" data-life-os-checked="' . esc_attr($isChecked ? '1' : '0') . '">';
         $html .= wp_nonce_field($nonce, '_wpnonce', true, false);
         $html .= '<input type="hidden" name="action" value="' . esc_attr($action) . '" />';
         $html .= '<input type="hidden" name="group_id" value="' . esc_attr((string) $groupId) . '" />';
@@ -1037,7 +1067,7 @@ final class Shortcodes
         $taskId = (int) ($task['id'] ?? 0);
         $title = trim((string) ($task['title'] ?? 'Task'));
         $description = trim((string) ($task['description'] ?? ''));
-        $isChecked = (string) ($task['status'] ?? '') === 'completed';
+        $isChecked = $this->taskService->isTaskComplete($task);
 
         if ($taskId <= 0) {
             return '<div class="life-os-task-item"><span class="life-os-checkmark ' . ($isChecked ? 'is-checked' : 'is-open') . '"></span><span class="life-os-task-title">' . esc_html($title) . '</span></div>';
@@ -1047,7 +1077,7 @@ final class Shortcodes
         $nonce = 'life_os_front_task_' . ($isChecked ? 'reactivate' : 'complete') . '_' . $taskId;
         $label = $isChecked ? 'Uncheck task ' . $title : 'Check off task ' . $title;
 
-        $html = '<form class="life-os-task-item" method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+        $html = '<form class="life-os-task-item" method="post" action="' . esc_url(admin_url('admin-post.php')) . '" data-life-os-task-form data-life-os-task-id="' . esc_attr((string) $taskId) . '" data-life-os-checked="' . esc_attr($isChecked ? '1' : '0') . '">';
         $html .= wp_nonce_field($nonce, '_wpnonce', true, false);
         $html .= '<input type="hidden" name="action" value="' . esc_attr($action) . '" />';
         $html .= '<input type="hidden" name="task_id" value="' . esc_attr((string) $taskId) . '" />';
@@ -1065,7 +1095,7 @@ final class Shortcodes
     {
         $html = '<section class="life-os-panel" id="life-os-task-form">';
         $html .= '<div class="life-os-panel-header"><div><h3>Add Item</h3></div></div>';
-        $html .= '<form class="life-os-form life-os-item-form" method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+        $html .= '<form class="life-os-form life-os-item-form" method="post" action="' . esc_url(admin_url('admin-post.php')) . '" data-life-os-task-create-form>';
         $html .= wp_nonce_field('life_os_front_task_create', '_wpnonce', true, false);
         $html .= '<input type="hidden" name="action" value="life_os_front_task_create" />';
         $html .= '<label>Item<input type="text" name="title" required /></label>';
@@ -1568,7 +1598,7 @@ final class Shortcodes
 
     private function isOverdue(array $task): bool
     {
-        if ((string) ($task['status'] ?? '') !== 'pending' || empty($task['due_at'])) {
+        if (! $this->taskService->isTaskIncomplete($task) || empty($task['due_at'])) {
             return false;
         }
 
@@ -1579,12 +1609,7 @@ final class Shortcodes
 
     private function isFrontendVisibleTask(array $task): bool
     {
-        $status = (string) ($task['status'] ?? '');
-        if ($status === 'completed') {
-            return true;
-        }
-
-        if ($status !== 'pending') {
+        if (! $this->taskService->isTaskVisible($task)) {
             return false;
         }
 
@@ -1854,6 +1879,109 @@ final class Shortcodes
     window.setInterval(update, 1000);
   });
 })();
+
+(() => {
+  const taskRoots = document.querySelectorAll('[data-life-os-ui^="tasks-checkbox"]');
+  if (!taskRoots.length) {
+    return;
+  }
+
+  const showNotice = (root, message, isError = false) => {
+    const notice = root.querySelector('[data-life-os-ajax-notice]');
+    if (!notice) {
+      return;
+    }
+
+    notice.textContent = message || '';
+    notice.className = message ? `life-os-ajax-notice ${isError ? 'is-error' : 'is-success'}` : 'life-os-ajax-notice';
+  };
+
+  const replaceBoard = (root, html) => {
+    if (!html) {
+      return;
+    }
+
+    const current = root.querySelector('.life-os-task-board');
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = html.trim();
+    const next = wrapper.firstElementChild;
+    if (current && next) {
+      current.replaceWith(next);
+    }
+  };
+
+  const postTaskAction = async (root, body) => {
+    const response = await window.fetch(root.dataset.lifeOsAjaxUrl || '/wp-admin/admin-ajax.php', {
+      method: 'POST',
+      credentials: 'same-origin',
+      body
+    });
+
+    const payload = await response.json();
+    if (!response.ok || !payload.success) {
+      throw new Error((payload && payload.data && payload.data.message) || 'Task update failed.');
+    }
+
+    replaceBoard(root, payload.data.board_html);
+    showNotice(root, payload.data.message || 'Updated.');
+  };
+
+  taskRoots.forEach((root) => {
+    root.addEventListener('submit', async (event) => {
+      const form = event.target instanceof HTMLFormElement ? event.target : null;
+      if (!form) {
+        return;
+      }
+
+      const isCreate = form.matches('[data-life-os-task-create-form]');
+      const isTask = form.matches('[data-life-os-task-form]');
+      const isCategory = form.matches('[data-life-os-category-form]');
+      if (!isCreate && !isTask && !isCategory) {
+        return;
+      }
+
+      event.preventDefault();
+      const body = new FormData(form);
+
+      if (isCreate) {
+        body.set('action', 'life_os_front_task_create_ajax');
+        body.set('nonce', root.dataset.lifeOsCreateNonce || '');
+      } else if (isTask) {
+        const checked = form.dataset.lifeOsChecked !== '1';
+        body.set('action', 'life_os_front_task_toggle');
+        body.set('nonce', root.dataset.lifeOsTaskNonce || '');
+        body.set('task_id', form.dataset.lifeOsTaskId || body.get('task_id') || '');
+        body.set('checked', checked ? '1' : '0');
+      } else {
+        const checked = form.dataset.lifeOsChecked !== '1';
+        body.set('action', 'life_os_front_task_group_toggle');
+        body.set('nonce', root.dataset.lifeOsCategoryNonce || '');
+        body.set('group_id', form.dataset.lifeOsGroupId || body.get('group_id') || '0');
+        body.set('checked', checked ? '1' : '0');
+      }
+
+      const buttons = form.querySelectorAll('button, input, select, textarea');
+      buttons.forEach((control) => {
+        control.disabled = true;
+      });
+
+      try {
+        await postTaskAction(root, body);
+        if (isCreate) {
+          form.reset();
+          buttons.forEach((control) => {
+            control.disabled = false;
+          });
+        }
+      } catch (error) {
+        showNotice(root, error instanceof Error ? error.message : 'Task update failed.', true);
+        buttons.forEach((control) => {
+          control.disabled = false;
+        });
+      }
+    });
+  });
+})();
 </script>
 HTML;
     }
@@ -1967,6 +2095,9 @@ HTML;
 .life-os-task-item:hover{background:#f4f8f8}
 .life-os-task-title{display:block;color:#050505;font-size:1.35rem;font-style:italic;line-height:1.25;overflow-wrap:anywhere}
 .life-os-task-copy small{display:block;margin-top:3px;color:#5f6669;font-size:.86rem;line-height:1.4;overflow-wrap:anywhere}
+.life-os-ajax-notice{display:none;margin:0 0 18px;padding:12px 14px;border-radius:14px;font-weight:800}
+.life-os-ajax-notice.is-success{display:block;background:#ecfdf3;color:#156c44;border:1px solid #b7ebc6}
+.life-os-ajax-notice.is-error{display:block;background:#fff1f2;color:#a61b29;border:1px solid #fecdd3}
 .life-os-card-list{list-style:none;padding:0;margin:0}
 .life-os-card-list li{padding:12px 0;border-bottom:1px solid rgba(19,45,53,.08)}
 .life-os-card-list li:last-child{border-bottom:none;padding-bottom:0}

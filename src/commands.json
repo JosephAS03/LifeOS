@@ -1,0 +1,154 @@
+[
+  {
+    "name": "today",
+    "description": "Show the focus queue and today's health snapshot.",
+    "type": 1,
+    "options": []
+  },
+  {
+    "name": "moment",
+    "description": "Look up timeline context around a timestamp.",
+    "type": 1,
+    "options": [
+      {
+        "name": "at",
+        "description": "ISO timestamp with offset",
+        "required": true,
+        "type": 3
+      },
+      {
+        "name": "radius_minutes",
+        "description": "Search radius in minutes",
+        "required": false,
+        "type": 4
+      }
+    ]
+  },
+  {
+    "name": "mood",
+    "description": "Create a mood entry.",
+    "type": 1,
+    "options": [
+      {
+        "name": "category",
+        "description": "Mood category",
+        "required": true,
+        "type": 3
+      },
+      {
+        "name": "note",
+        "description": "Optional note",
+        "required": false,
+        "type": 3
+      }
+    ]
+  },
+  {
+    "name": "task-add",
+    "description": "Add a task.",
+    "type": 1,
+    "options": [
+      {
+        "name": "title",
+        "description": "Task title",
+        "required": true,
+        "type": 3
+      },
+      {
+        "name": "due_at",
+        "description": "ISO timestamp with offset",
+        "required": false,
+        "type": 3
+      },
+      {
+        "name": "decay_after_hours",
+        "description": "Decay window in hours; zero disables decay",
+        "required": false,
+        "type": 4
+      },
+      {
+        "name": "category",
+        "description": "Task category",
+        "required": false,
+        "type": 3
+      }
+    ]
+  },
+  {
+    "name": "task-done",
+    "description": "Complete a task by ID.",
+    "type": 1,
+    "options": [
+      {
+        "name": "id",
+        "description": "Task ID",
+        "required": true,
+        "type": 4
+      }
+    ]
+  },
+  {
+    "name": "task-snooze",
+    "description": "Snooze a task by ID.",
+    "type": 1,
+    "options": [
+      {
+        "name": "id",
+        "description": "Task ID",
+        "required": true,
+        "type": 4
+      },
+      {
+        "name": "minutes",
+        "description": "Minutes to snooze",
+        "required": true,
+        "type": 4
+      }
+    ]
+  },
+  {
+    "name": "health-summary",
+    "description": "Summarize health metrics for a date.",
+    "type": 1,
+    "options": [
+      {
+        "name": "date",
+        "description": "YYYY-MM-DD",
+        "required": false,
+        "type": 3
+      }
+    ]
+  },
+  {
+    "name": "finance-recent",
+    "description": "Show recent archived transactions.",
+    "type": 1,
+    "options": [
+      {
+        "name": "days",
+        "description": "Number of days to include",
+        "required": false,
+        "type": 4
+      }
+    ]
+  },
+  {
+    "name": "message-me",
+    "description": "Send or schedule a private LifeOS message.",
+    "type": 1,
+    "options": [
+      {
+        "name": "message",
+        "description": "Message to send",
+        "required": true,
+        "type": 3
+      },
+      {
+        "name": "send_at",
+        "description": "ISO timestamp with offset",
+        "required": false,
+        "type": 3
+      }
+    ]
+  }
+]

@@ -21,6 +21,7 @@ final class TaskService
     }
 
     private ?BotEventService $botEventService = null;
+    private ?bool $taskStatusColumnsReady = null;
 
     public function setBotEventService(BotEventService $botEventService): void
     {
@@ -56,6 +57,71 @@ final class TaskService
         return is_array($rows) ? $rows : [];
     }
 
+    public function listChecklistTasks(int $userId, int $limit = 500): array
+    {
+        global $wpdb;
+
+        if (! $this->hasTaskStatusColumns()) {
+            return array_values(array_filter(
+                $this->listTasks($userId, null, $limit),
+                static fn (array $task): bool => in_array((string) ($task['status'] ?? ''), ['pending', 'completed'], true)
+            ));
+        }
+
+        $tasksTable = Tables::prefixed('tasks');
+        $groupsTable = Tables::prefixed('task_groups');
+        $limit = max(1, min(500, $limit));
+
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT t.*, g.name AS group_name, g.type AS group_type, g.notification_condition AS group_notification_condition FROM {$tasksTable} t LEFT JOIN {$groupsTable} g ON g.id = t.group_id WHERE t.wp_user_id = %d AND t.status <> 'cancelled' AND t.visibility_status = 'visible' AND t.completion_status IN ('incomplete', 'completed') ORDER BY COALESCE(g.name, ''), COALESCE(t.due_at, t.created_at), t.id ASC LIMIT %d",
+                $userId,
+                $limit
+            ),
+            ARRAY_A
+        );
+
+        return is_array($rows) ? $rows : [];
+    }
+
+    public function taskCompletionStatus(array $task): string
+    {
+        $status = isset($task['completion_status']) ? sanitize_key((string) $task['completion_status']) : '';
+        if (in_array($status, ['incomplete', 'completed'], true)) {
+            return $status;
+        }
+
+        return (string) ($task['status'] ?? '') === 'completed' || ! empty($task['completed_at'])
+            ? 'completed'
+            : 'incomplete';
+    }
+
+    public function taskVisibilityStatus(array $task): string
+    {
+        $status = isset($task['visibility_status']) ? sanitize_key((string) $task['visibility_status']) : '';
+        if (in_array($status, ['visible', 'decayed'], true)) {
+            return $status;
+        }
+
+        return (string) ($task['status'] ?? '') === 'decayed' ? 'decayed' : 'visible';
+    }
+
+    public function isTaskComplete(array $task): bool
+    {
+        return $this->taskCompletionStatus($task) === 'completed';
+    }
+
+    public function isTaskIncomplete(array $task): bool
+    {
+        return $this->taskCompletionStatus($task) === 'incomplete';
+    }
+
+    public function isTaskVisible(array $task): bool
+    {
+        return (string) ($task['status'] ?? '') !== 'cancelled'
+            && $this->taskVisibilityStatus($task) === 'visible';
+    }
+
     public function createTask(int $userId, array $payload, string $source = 'manual'): array
     {
         global $wpdb;
@@ -71,25 +137,31 @@ final class TaskService
         $groupId = $this->resolveTaskGroupId($userId, $payload, $recurrenceKey !== null || $source === 'recurring_task');
         $metadata = $this->taskMetadata($payload, $source);
 
-        $wpdb->insert(
-            $table,
-            [
-                'wp_user_id' => $userId,
-                'group_id' => $groupId,
-                'title' => $title,
-                'description' => $description,
-                'status' => 'pending',
-                'due_at' => $dueAt,
-                'decay_after_hours' => $this->decimalForDb($decayHours),
-                'priority' => $priority,
-                'source' => sanitize_key($source),
-                'recurrence_key' => $recurrenceKey ?: null,
-                'metadata_json' => wp_json_encode($metadata),
-                'created_at' => $now,
-                'updated_at' => $now,
-            ],
-            ['%d', '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s']
-        );
+        $insert = [
+            'wp_user_id' => $userId,
+            'group_id' => $groupId,
+            'title' => $title,
+            'description' => $description,
+            'status' => 'pending',
+            'due_at' => $dueAt,
+            'decay_after_hours' => $this->decimalForDb($decayHours),
+            'priority' => $priority,
+            'source' => sanitize_key($source),
+            'recurrence_key' => $recurrenceKey ?: null,
+            'metadata_json' => wp_json_encode($metadata),
+            'created_at' => $now,
+            'updated_at' => $now,
+        ];
+        $formats = ['%d', '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s'];
+
+        if ($this->hasTaskStatusColumns()) {
+            $insert['completion_status'] = 'incomplete';
+            $insert['visibility_status'] = 'visible';
+            $formats[] = '%s';
+            $formats[] = '%s';
+        }
+
+        $wpdb->insert($table, $insert, $formats);
 
         $taskId = (int) $wpdb->insert_id;
 
@@ -216,15 +288,22 @@ final class TaskService
         }
 
         $completedAt = gmdate('Y-m-d H:i:s');
+        $updates = [
+            'status' => 'completed',
+            'completed_at' => $completedAt,
+            'updated_at' => $completedAt,
+        ];
+        $formats = ['%s', '%s', '%s'];
+        if ($this->hasTaskStatusColumns()) {
+            $updates['completion_status'] = 'completed';
+            $formats[] = '%s';
+        }
+
         $wpdb->update(
             $table,
-            [
-                'status' => 'completed',
-                'completed_at' => $completedAt,
-                'updated_at' => $completedAt,
-            ],
+            $updates,
             ['id' => $taskId],
-            ['%s', '%s', '%s'],
+            $formats,
             ['%d']
         );
 
@@ -375,17 +454,26 @@ final class TaskService
             $decayHours = self::DEFAULT_DECAY_AFTER_HOURS;
         }
 
+        $updates = [
+            'status' => 'pending',
+            'completed_at' => null,
+            'decay_after_hours' => $this->decimalForDb($decayHours),
+            'metadata_json' => wp_json_encode($metadata),
+            'updated_at' => $now,
+        ];
+        $formats = ['%s', '%s', '%s', '%s', '%s'];
+        if ($this->hasTaskStatusColumns()) {
+            $updates['completion_status'] = 'incomplete';
+            $updates['visibility_status'] = 'visible';
+            $formats[] = '%s';
+            $formats[] = '%s';
+        }
+
         $wpdb->update(
             Tables::prefixed('tasks'),
-            [
-                'status' => 'pending',
-                'completed_at' => null,
-                'decay_after_hours' => $this->decimalForDb($decayHours),
-                'metadata_json' => wp_json_encode($metadata),
-                'updated_at' => $now,
-            ],
+            $updates,
             ['id' => $taskId],
-            ['%s', '%s', '%s', '%s', '%s'],
+            $formats,
             ['%d']
         );
 
@@ -463,8 +551,12 @@ final class TaskService
         global $wpdb;
 
         $table = Tables::prefixed('tasks');
+        $hasSplitStatus = $this->hasTaskStatusColumns();
+        $where = $hasSplitStatus
+            ? "status <> 'cancelled' AND visibility_status = 'visible' AND due_at IS NOT NULL"
+            : "status = 'pending' AND due_at IS NOT NULL";
         $rows = $wpdb->get_results(
-            "SELECT * FROM {$table} WHERE status = 'pending' AND due_at IS NOT NULL",
+            "SELECT * FROM {$table} WHERE {$where}",
             ARRAY_A
         );
 
@@ -477,6 +569,10 @@ final class TaskService
             }
 
             $decayedAt = gmdate('Y-m-d H:i:s');
+            $metadata = $this->decodeMetadata($task['metadata_json'] ?? null);
+            $metadata['visibility_status'] = 'decayed';
+            $metadata['decayed_at'] = gmdate('c');
+            $metadata['completion_status'] = $this->taskCompletionStatus($task);
 
             $wpdb->insert(
                 Tables::prefixed('task_vault'),
@@ -489,17 +585,28 @@ final class TaskService
                     'due_at' => $task['due_at'],
                     'decayed_at' => $decayedAt,
                     'restore_count' => 0,
-                    'metadata_json' => $task['metadata_json'],
+                    'metadata_json' => wp_json_encode($metadata),
                 ]
             );
 
+            $updates = $hasSplitStatus
+                ? [
+                    'visibility_status' => 'decayed',
+                    'metadata_json' => wp_json_encode($metadata),
+                    'updated_at' => $decayedAt,
+                ]
+                : [
+                    'status' => 'decayed',
+                    'metadata_json' => wp_json_encode($metadata),
+                    'updated_at' => $decayedAt,
+                ];
+
             $wpdb->update(
                 $table,
-                [
-                    'status' => 'decayed',
-                    'updated_at' => $decayedAt,
-                ],
-                ['id' => (int) $task['id']]
+                $updates,
+                ['id' => (int) $task['id']],
+                ['%s', '%s', '%s'],
+                ['%d']
             );
 
             $this->timelineRepository->upsert('task', (int) $task['id'], [
@@ -512,7 +619,9 @@ final class TaskService
                 'precision_type' => 'exact',
                 'source' => 'system',
                 'metadata' => [
-                    'status' => 'decayed',
+                    'status' => $task['status'],
+                    'completion_status' => $this->taskCompletionStatus($task),
+                    'visibility_status' => 'decayed',
                     'decayed_at' => $decayedAt,
                     'decay_after_hours' => $this->storedDecayHours($task),
                 ],
@@ -520,6 +629,8 @@ final class TaskService
 
             $this->auditLogService->record('task_decayed', 'task', (int) $task['id'], [
                 'decayed_at' => $decayedAt,
+                'completion_status' => $this->taskCompletionStatus($task),
+                'visibility_status' => 'decayed',
                 'decay_after_hours' => $this->storedDecayHours($task),
             ], (int) $task['wp_user_id']);
 
@@ -536,9 +647,12 @@ final class TaskService
         $tasksTable = Tables::prefixed('tasks');
         $groupsTable = Tables::prefixed('task_groups');
         $now = gmdate('Y-m-d H:i:s');
+        $where = $this->hasTaskStatusColumns()
+            ? "t.status <> 'cancelled' AND t.completion_status = 'incomplete' AND t.visibility_status = 'visible' AND t.due_at IS NOT NULL AND t.due_at <= %s"
+            : "t.status = 'pending' AND t.due_at IS NOT NULL AND t.due_at <= %s";
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT t.*, g.name AS group_name, g.type AS group_type, g.notification_condition, g.voice_message FROM {$tasksTable} t LEFT JOIN {$groupsTable} g ON g.id = t.group_id WHERE t.status = 'pending' AND t.due_at IS NOT NULL AND t.due_at <= %s ORDER BY COALESCE(t.group_id, 0), t.due_at ASC LIMIT %d",
+                "SELECT t.*, g.name AS group_name, g.type AS group_type, g.notification_condition, g.voice_message FROM {$tasksTable} t LEFT JOIN {$groupsTable} g ON g.id = t.group_id WHERE {$where} ORDER BY COALESCE(t.group_id, 0), t.due_at ASC LIMIT %d",
                 $now,
                 max(1, min(250, $limit))
             ),
@@ -943,6 +1057,21 @@ final class TaskService
         return (bool) $deleted;
     }
 
+    public function deleteAllRecurringTasks(int $userId, string $source = 'manual'): int
+    {
+        global $wpdb;
+
+        $deleted = $wpdb->delete(Tables::prefixed('task_recurring_rules'), ['wp_user_id' => $userId], ['%d']);
+        $count = $deleted === false ? 0 : (int) $deleted;
+
+        $this->auditLogService->record('recurring_tasks_cleared', 'task_recurring_rule', 0, [
+            'count' => $count,
+            'source' => $source,
+        ], $userId);
+
+        return $count;
+    }
+
     private function bulkRecurringSchedulePayload(array $payload): array
     {
         $updates = [];
@@ -1064,12 +1193,19 @@ final class TaskService
         $table = Tables::prefixed('tasks');
         $now = gmdate('Y-m-d H:i:s');
         $groupWhere = $groupId > 0 ? 'group_id = %d' : '(group_id = 0 OR group_id IS NULL)';
+        $hasSplitStatus = $this->hasTaskStatusColumns();
 
         if ($completed) {
             $args = $groupId > 0 ? [$now, $now, $userId, $groupId] : [$now, $now, $userId];
+            $set = $hasSplitStatus
+                ? "status = 'completed', completion_status = 'completed', completed_at = %s, updated_at = %s"
+                : "status = 'completed', completed_at = %s, updated_at = %s";
+            $where = $hasSplitStatus
+                ? "status <> 'cancelled' AND visibility_status = 'visible' AND completion_status = 'incomplete'"
+                : "status = 'pending'";
             $updated = (int) $wpdb->query(
                 $wpdb->prepare(
-                    "UPDATE {$table} SET status = 'completed', completed_at = %s, updated_at = %s WHERE wp_user_id = %d AND {$groupWhere} AND status = 'pending'",
+                    "UPDATE {$table} SET {$set} WHERE wp_user_id = %d AND {$groupWhere} AND {$where}",
                     ...$args
                 )
             );
@@ -1077,11 +1213,20 @@ final class TaskService
             return $updated;
         }
 
-        $statusWhere = $includeDecayed ? "status IN ('completed', 'decayed')" : "status = 'completed'";
+        if ($hasSplitStatus) {
+            $visibilityWhere = $includeDecayed ? "visibility_status IN ('visible', 'decayed')" : "visibility_status = 'visible'";
+            $visibilitySet = $includeDecayed ? ", visibility_status = 'visible'" : '';
+            $statusWhere = "status <> 'cancelled' AND completion_status = 'completed' AND {$visibilityWhere}";
+            $set = "status = 'pending', completion_status = 'incomplete'{$visibilitySet}, completed_at = NULL, updated_at = %s";
+        } else {
+            $statusWhere = $includeDecayed ? "status IN ('completed', 'decayed')" : "status = 'completed'";
+            $set = "status = 'pending', completed_at = NULL, updated_at = %s";
+        }
+
         $args = $groupId > 0 ? [$now, $userId, $groupId] : [$now, $userId];
         $updated = (int) $wpdb->query(
             $wpdb->prepare(
-                "UPDATE {$table} SET status = 'pending', completed_at = NULL, updated_at = %s WHERE wp_user_id = %d AND {$groupWhere} AND {$statusWhere}",
+                "UPDATE {$table} SET {$set} WHERE wp_user_id = %d AND {$groupWhere} AND {$statusWhere}",
                 ...$args
             )
         );
@@ -1121,10 +1266,13 @@ final class TaskService
         $table = Tables::prefixed('tasks');
         $start = gmdate('Y-m-d H:i:s');
         $end = gmdate('Y-m-d H:i:s', time() + ($hours * 3600));
+        $where = $this->hasTaskStatusColumns()
+            ? "wp_user_id = %d AND status <> 'cancelled' AND completion_status = 'incomplete' AND visibility_status = 'visible' AND due_at BETWEEN %s AND %s"
+            : "wp_user_id = %d AND status = 'pending' AND due_at BETWEEN %s AND %s";
 
         return (int) $wpdb->get_var(
             $wpdb->prepare(
-                "SELECT COUNT(*) FROM {$table} WHERE wp_user_id = %d AND status = 'pending' AND due_at BETWEEN %s AND %s",
+                "SELECT COUNT(*) FROM {$table} WHERE {$where}",
                 $userId,
                 $start,
                 $end
@@ -1140,10 +1288,13 @@ final class TaskService
         $groupsTable = Tables::prefixed('task_groups');
         $limit = max(1, min(100, $limit));
         $end = gmdate('Y-m-d H:i:s', time() + (max(0, $lookaheadHours) * 3600));
+        $where = $this->hasTaskStatusColumns()
+            ? "t.wp_user_id = %d AND t.status <> 'cancelled' AND t.completion_status = 'incomplete' AND t.visibility_status = 'visible' AND (t.due_at IS NULL OR t.due_at <= %s)"
+            : "t.wp_user_id = %d AND t.status = 'pending' AND (t.due_at IS NULL OR t.due_at <= %s)";
 
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT t.*, g.name AS group_name, g.type AS group_type, g.notification_condition AS group_notification_condition FROM {$tasksTable} t LEFT JOIN {$groupsTable} g ON g.id = t.group_id WHERE t.wp_user_id = %d AND t.status = 'pending' AND (t.due_at IS NULL OR t.due_at <= %s) ORDER BY CASE WHEN t.due_at IS NULL THEN 1 ELSE 0 END, COALESCE(t.due_at, t.created_at) ASC LIMIT %d",
+                "SELECT t.*, g.name AS group_name, g.type AS group_type, g.notification_condition AS group_notification_condition FROM {$tasksTable} t LEFT JOIN {$groupsTable} g ON g.id = t.group_id WHERE {$where} ORDER BY CASE WHEN t.due_at IS NULL THEN 1 ELSE 0 END, COALESCE(t.due_at, t.created_at) ASC LIMIT %d",
                 $userId,
                 $end,
                 $limit
@@ -1510,11 +1661,14 @@ final class TaskService
 
         $table = Tables::prefixed('tasks');
         $now = gmdate('Y-m-d H:i:s');
-        $pending = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$table} WHERE group_id = %d AND status = 'pending'", $groupId));
+        $where = $this->hasTaskStatusColumns()
+            ? "group_id = %d AND status <> 'cancelled' AND completion_status = 'incomplete' AND visibility_status = 'visible'"
+            : "group_id = %d AND status = 'pending'";
+        $pending = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$table} WHERE {$where}", $groupId));
         if ($pending === 0) {
             return false;
         }
-        $notDue = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$table} WHERE group_id = %d AND status = 'pending' AND (due_at IS NULL OR due_at > %s)", $groupId, $now));
+        $notDue = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$table} WHERE {$where} AND (due_at IS NULL OR due_at > %s)", $groupId, $now));
 
         return $notDue === 0;
     }
@@ -1609,6 +1763,22 @@ final class TaskService
         }
 
         return min(87600.0, max(0.0, round((float) $raw, 2)));
+    }
+
+    private function hasTaskStatusColumns(): bool
+    {
+        if ($this->taskStatusColumnsReady !== null) {
+            return $this->taskStatusColumnsReady;
+        }
+
+        global $wpdb;
+
+        $table = Tables::prefixed('tasks');
+        $completion = $wpdb->get_var($wpdb->prepare('SHOW COLUMNS FROM `' . esc_sql($table) . '` LIKE %s', 'completion_status'));
+        $visibility = $wpdb->get_var($wpdb->prepare('SHOW COLUMNS FROM `' . esc_sql($table) . '` LIKE %s', 'visibility_status'));
+        $this->taskStatusColumnsReady = is_string($completion) && $completion !== '' && is_string($visibility) && $visibility !== '';
+
+        return $this->taskStatusColumnsReady;
     }
 
     private function storedDecayHours(array $task): ?float

@@ -8,4 +8,10 @@ dist/
 coverage/
 Thumbs.db
 Desktop.ini
+/target/
+/data/
+/Discord Bot/data/
+*.sqlite*
+*.db
+*.exe
 

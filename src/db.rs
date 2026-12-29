@@ -1,0 +1,139 @@
+use crate::tasks;
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
+use rusqlite::{params, Connection, Params};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc,Mutex};
+
+#[derive(Clone)]
+pub struct Db(Arc<Mutex<Connection>>,pub Tz);
+
+impl Db {
+    pub fn open(path:&str,tz:Tz)->Result<Self>{
+        let c=Connection::open(path)?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        Ok(Self(Arc::new(Mutex::new(c)),tz))
+    }
+    pub async fn run<T:Send+'static>(&self, f:impl FnOnce(&Connection)->Result<T>+Send+'static)->Result<T>{
+        let db=self.clone();
+        tokio::task::spawn_blocking(move||{
+            let mut c=db.0.lock().map_err(|_|anyhow::anyhow!("Database lock unavailable"))?;
+            let tx=c.transaction()?;
+            let out=f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        }).await?
+    }
+}
+
+pub fn rows(c:&Connection,sql:&str,args:impl Params)->Result<Value>{
+    let mut s=c.prepare(sql)?;
+    let results=s.query_map(args, |r|r.get(0))?.collect::<rusqlite::Result<Vec<Value>>>()?;
+    Ok(Value::Array(results))
+}
+
+pub fn text(s:&str,len:usize)->Result<String>{
+    ensure!(!s.trim().is_empty() && s.chars().count()<=len,"Enter between 1 and {len} characters");
+    Ok(s.trim().to_owned())
+}
+
+pub fn log(c:&Connection,domain:&str,title:&str,note:&str,at:Option<i64>)->Result<()>{
+    c.execute("INSERT INTO log(domain,title,note,at) VALUES(?,?,?,coalesce(?,unixepoch()))",params![domain,title,note,at])?;
+    Ok(())
+}
+
+pub fn now()->i64 { Utc::now().timestamp() }
+pub fn timestamp(s:&str)->Result<i64>{
+    if let Ok(dt)=DateTime::parse_from_rfc3339(s){return Ok(dt.timestamp())}
+    Ok(NaiveDateTime::parse_from_str(s,"%Y-%m-%d %H:%M:%S").context("Use an ISO timestamp with timezone")?.and_utc().timestamp())
+}
+pub fn day(tz:Tz)->NaiveDate { Utc::now().with_timezone(&tz).date_naive() }
+pub fn summary(c:&Connection,date:NaiveDate,tz:Tz)->Result<Value>{
+    let midnight=|d:NaiveDate|tz.from_local_datetime(&d.and_hms_opt(0,0,0).unwrap()).earliest().context("Invalid day").map(|t|t.timestamp());
+    let from=midnight(date)?;
+    let to=midnight(date.succ_opt().context("Invalid date")?)?;
+    Ok(c.query_row("SELECT json_object('steps',coalesce(sum(value) FILTER(WHERE metric='step_count'),0),
+        'sleep',round(coalesce(sum(value) FILTER(WHERE metric IN ('sleep_hours','sleep_interval')),0),2),
+        'pulse',round(avg(value) FILTER(WHERE metric IN ('heart_rate','resting_heart_rate')),1),
+        'weight',(SELECT value FROM health WHERE metric='weight' AND at>=?1 AND at<?2 ORDER BY at DESC,id DESC LIMIT 1))
+        FROM health WHERE at>=?1 AND at<?2",[from,to],|r|r.get(0))?)
+}
+pub fn timeline(c:&Connection,at:i64,radius:i64,limit:i64)->Result<Value>{
+    rows(c,"SELECT json_object('id',id,'domain',domain,'title',title,'note',note,'at',at)
+        FROM log WHERE at BETWEEN ? AND ? ORDER BY at DESC,id DESC LIMIT ?",[at-radius,at+radius,limit])
+}
+pub fn finance(c:&Connection,from:NaiveDate)->Result<Value>{
+    rows(c,"SELECT json_object('id',id,'name',name,'amount',amount,'date',date,'account',account)
+        FROM finance WHERE date>=? ORDER BY date DESC,id DESC LIMIT 1000",[from.to_string()])
+}
+pub fn snapshot(c:&Connection,tz:Tz,managed:bool)->Result<Value>{
+    let today=day(tz);
+    let mut data=json!({
+        "tasks":tasks::list(c,managed)?,
+        "rules":tasks::rules(c)?,
+        "summary":summary(c,today,tz)?,
+        "health":rows(c,"SELECT json_object('id',id,'metric',metric,'value',value,'unit',unit,'at',at) FROM health ORDER BY at DESC,id DESC LIMIT 200",[])?,
+        "finance":finance(c,NaiveDate::MIN)?,
+        "moods":rows(c,"SELECT json_object('id',id,'title',title,'note',note,'at',at) FROM log WHERE domain='Mood' ORDER BY at DESC,id DESC LIMIT 100",[])?,
+        "timeline":timeline(c,now(),100*365*86400,250)?,
+        "reminders":rows(c,"SELECT json_object('id',id,'message',message,'due',due,'sent',sent) FROM reminders ORDER BY sent,due LIMIT 200",[])?,
+        "today":today,"zone":tz.name()
+    });
+    if !managed {data["tasks"].as_array_mut().unwrap().retain(|t|t["visible"]==1);}
+    Ok(data)
+}
+
+pub fn record(c:&Connection,domain:&str,p:&Value,tz:Tz)->Result<Value>{
+    let s=|k:&str|p[k].as_str().unwrap_or_default();
+    match domain {
+        "mood"=>log(c,"Mood",&text(s("category"),64)?,s("note"),p["at"].as_i64())?,
+        "health"=>{
+            let metric=text(s("type"),64)?;
+            let at=p["at"].as_i64().or_else(||s("start_at").parse::<DateTime<Utc>>().ok().map(|t|t.timestamp()))
+                .unwrap_or_else(now);
+            let value=if metric=="sleep_interval"{
+                (timestamp(s("end_at"))?-at) as f64/3600.
+            }else{p["value"].as_f64().or_else(||s("value").parse().ok()).context("Enter a measurement")?};
+            ensure!(value.is_finite()&&value>=0.,"Invalid measurement");
+            if c.execute("INSERT INTO health(metric,value,unit,at,source_id) VALUES(?,?,?,?,?) ON CONFLICT(source_id) DO NOTHING",
+                params![metric,value,s("unit"),at,p["key"].as_str()])?>0{
+                log(c,"Health",&metric,&format!("{} {}",value,s("unit")),Some(at))?;
+            }else{return Ok(json!({"inserted":0}))}
+        }
+        "finance"=>{
+            let date=s("date").parse::<NaiveDate>().context("Invalid date")?;
+            let amount=p["amount"].as_f64().context("Invalid amount")?;
+            let name=text(s("name"),240)?;
+            if c.execute("INSERT INTO finance(name,amount,date,account,source_id) VALUES(?,?,?,?,?) ON CONFLICT(source_id) DO NOTHING",
+                params![name,amount,date.to_string(),s("account"),p["key"].as_str()])?>0{
+                log(c,"Finance",&name,&format!("{amount:.2}"),date.and_hms_opt(12,0,0).and_then(|d|d.and_local_timezone(tz).earliest()).map(|t|t.timestamp()))?;
+            }else{return Ok(json!({"inserted":0}))}
+        }
+        "reminders"=>{
+            let message=text(s("message"),1500)?;
+            let due=p["due"].as_i64().unwrap_or_else(now);
+            c.execute("INSERT INTO reminders(message,due) VALUES(?,?)",params![message,due])?;
+            let id=c.last_insert_rowid();
+            log(c,"Reminders",&message,"Scheduled",None)?;
+            return Ok(json!({"id":id}))
+        }
+        "cancel"=>{c.execute("DELETE FROM reminders WHERE id=? AND sent=0",[p["id"].as_i64().context("Invalid reminder")?])?;}
+        _=>bail!("Unknown record type"),
+    }
+    Ok(json!({"inserted":1}))
+}
+
+pub fn bridge_import(c:&Connection,body:&Value,tz:Tz)->Result<Value>{
+    let mut count=0;
+    for row in body["records"].as_array().context("Missing records")?{
+        let mut r=row.clone();
+        r["at"]=json!(timestamp(row["start_at"].as_str().context("Missing start_at")?)?);
+        let id=row["source_id"].as_str().map(str::to_owned)
+            .unwrap_or_else(||hex::encode(Sha256::digest(row.to_string())));
+        r["key"]=json!(format!("{}:{}",body["source"],id));
+        count+=record(c,"health",&r,tz)?["inserted"].as_u64().unwrap_or(0);
+    }
+    Ok(json!({"inserted":count}))
+}

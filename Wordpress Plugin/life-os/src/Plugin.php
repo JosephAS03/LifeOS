@@ -6,6 +6,7 @@ namespace LifeOS;
 
 use LifeOS\Admin\FinanceConnectionsPage;
 use LifeOS\Admin\SettingsPage;
+use LifeOS\Admin\TableSorter;
 use LifeOS\Admin\TasksPage;
 use LifeOS\Frontend\Shortcodes;
 use LifeOS\Repositories\NonceRepository;
@@ -59,6 +60,7 @@ final class Plugin
         (new SettingsPage($options, $discordOAuthService, $pageProvisioner, $voiceMonkeyService))->boot();
         (new TasksPage($taskService))->boot();
         (new FinanceConnectionsPage($financeProvider))->boot();
+        (new TableSorter())->boot();
         $pageProvisioner->boot();
         (new Shortcodes($taskService, $moodService, $healthImportService, $financeProvider, $timelineRepository, $pageProvisioner, $options))->boot();
         (new RestApi(

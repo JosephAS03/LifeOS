@@ -1,0 +1,42 @@
+
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LifeOS</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+<body>
+<section id="auth" hidden>
+  <form id="login">
+    <div class="brand"><span class="mark"><svg><use href="/icons.svg#activity"/></svg></span>LifeOS</div>
+    <h1>Sign in</h1>
+    <div id="credentials">
+      <label>Username<input name="username" autocomplete="username" required value="admin"></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+    </div>
+    <div id="change" hidden>
+      <label id="code">Server setup code<input name="code" autocomplete="one-time-code"></label>
+      <label>New password<input name="new_password" type="password" autocomplete="new-password" placeholder="At least 12 characters" minlength="12"></label>
+      <label>Confirm password<input name="confirm" type="password" autocomplete="new-password"></label>
+    </div>
+    <p role="alert" id="loginError" hidden></p>
+    <button class="primary">Sign in <svg><use href="/icons.svg#move-right"/></svg></button>
+  </form>
+</section>
+<div id="console" hidden>
+  <aside>
+    <a class="brand" href="#today"><span class="mark"><svg><use href="/icons.svg#activity"/></svg></span>LifeOS</a>
+    <nav></nav>
+    <div id="session"></div>
+  </aside>
+  <div id="workspace">
+    <header><button class="plain" id="menu" aria-label="Toggle menu"><svg><use href="/icons.svg#menu"/></svg></button>
+      <span id="crumb"></span><div id="status"></div></header>
+    <main></main>
+  </div>
+</div>
+<dialog><form id="editor"></form></dialog>
+<output hidden></output>
+</body>
+</html>

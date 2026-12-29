@@ -61,6 +61,8 @@ final class Installer
             title VARCHAR(190) NOT NULL,
             description LONGTEXT NULL,
             status VARCHAR(32) NOT NULL DEFAULT 'pending',
+            completion_status VARCHAR(32) NOT NULL DEFAULT 'incomplete',
+            visibility_status VARCHAR(32) NOT NULL DEFAULT 'visible',
             due_at DATETIME NULL,
             decay_after_hours DECIMAL(8,2) NULL,
             priority VARCHAR(16) NOT NULL DEFAULT 'normal',
@@ -72,6 +74,8 @@ final class Installer
             completed_at DATETIME NULL,
             PRIMARY KEY  (id),
             KEY status_due (status, due_at),
+            KEY completion_visibility (completion_status, visibility_status),
+            KEY visibility_due (visibility_status, due_at),
             KEY wp_user_id (wp_user_id),
             KEY group_id (group_id),
             KEY recurrence_key (recurrence_key)
@@ -412,6 +416,8 @@ final class Installer
     private static function ensureSchemaCompatibility(): void
     {
         self::ensureColumn(Tables::prefixed('tasks'), 'group_id', 'BIGINT UNSIGNED NULL');
+        self::ensureColumn(Tables::prefixed('tasks'), 'completion_status', "VARCHAR(32) NOT NULL DEFAULT 'incomplete'");
+        self::ensureColumn(Tables::prefixed('tasks'), 'visibility_status', "VARCHAR(32) NOT NULL DEFAULT 'visible'");
         self::ensureColumn(Tables::prefixed('tasks'), 'decay_after_hours', 'DECIMAL(8,2) NULL');
         self::ensureColumn(Tables::prefixed('tasks'), 'priority', "VARCHAR(16) NOT NULL DEFAULT 'normal'");
         self::ensureColumn(Tables::prefixed('tasks'), 'source', "VARCHAR(64) NOT NULL DEFAULT 'manual'");
@@ -449,6 +455,22 @@ final class Installer
         self::ensureColumn(Tables::prefixed('audit_log'), 'created_at', 'DATETIME NULL');
         self::modifyColumn(Tables::prefixed('tasks'), 'decay_after_hours', 'DECIMAL(8,2) NULL');
         self::modifyColumn(Tables::prefixed('task_recurring_rules'), 'decay_after_hours', 'DECIMAL(8,2) NULL');
+        self::backfillTaskStatusColumns();
+    }
+
+    private static function backfillTaskStatusColumns(): void
+    {
+        global $wpdb;
+
+        $table = Tables::prefixed('tasks');
+        if (! self::tableExists($table)) {
+            return;
+        }
+
+        $wpdb->query("UPDATE {$table} SET completion_status = 'completed' WHERE status = 'completed' OR completed_at IS NOT NULL");
+        $wpdb->query("UPDATE {$table} SET completion_status = 'incomplete' WHERE completion_status IS NULL OR completion_status = ''");
+        $wpdb->query("UPDATE {$table} SET visibility_status = 'decayed' WHERE status = 'decayed'");
+        $wpdb->query("UPDATE {$table} SET visibility_status = 'visible' WHERE visibility_status IS NULL OR visibility_status = ''");
     }
 
     private static function hasCoreTables(): bool

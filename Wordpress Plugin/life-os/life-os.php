@@ -3,7 +3,7 @@
  * Plugin Name: LIFE OS
  * Plugin URI: https://github.com/JosephAS03/LifeOS
  * Description: Timeline-first personal dashboard for health, finance, tasks, mood, and Discord automation.
- * Version: 0.2.13
+ * Version: 0.2.16
  * Author: Joseph Alexander Simpson
  * Author URI: https://github.com/JosephAS03/LifeOS
  * Update URI: https://github.com/JosephAS03/LifeOS
@@ -17,7 +17,7 @@ if (! defined('ABSPATH')) {
     exit;
 }
 
-define('LIFE_OS_VERSION', '0.2.13');
+define('LIFE_OS_VERSION', '0.2.16');
 define('LIFE_OS_FILE', __FILE__);
 define('LIFE_OS_DIR', plugin_dir_path(__FILE__));
 define('LIFE_OS_URL', plugin_dir_url(__FILE__));
