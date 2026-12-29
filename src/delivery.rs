@@ -1,10 +1,59 @@
 use crate::{db::Db, discord::Bot, setting};
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use chrono::{Timelike, Utc};
 use chrono_tz::America::New_York;
 use reqwest::Client;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::json;
+use serde_json::{json, Value};
+
+#[derive(Clone)]
+pub struct VoiceMonkey {
+    token: String,
+    device: String,
+    endpoint: String,
+}
+
+impl VoiceMonkey {
+    pub fn configured() -> Option<Self> {
+        Some(Self {
+            token: setting("VOICE_MONKEY_TOKEN")?,
+            device: setting("VOICE_MONKEY_DEVICE")?,
+            endpoint: "https://api-v3.voicemonkey.io/announce".into(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn mock(endpoint: String) -> Self {
+        Self {
+            token: "fake-secret".into(),
+            device: "speaker".into(),
+            endpoint,
+        }
+    }
+
+    pub async fn announce(&self, http: &Client, message: &str) -> Result<()> {
+        let response = http
+            .post(&self.endpoint)
+            .json(&json!({"token":self.token,"device":self.device,"speech":message}))
+            .send()
+            .await
+            .context("Could not reach Voice Monkey.")?;
+        ensure!(
+            response.status().is_success(),
+            "Voice Monkey returned HTTP {}. Check the v3 token and device ID.",
+            response.status().as_u16()
+        );
+        let result: Value = response
+            .json()
+            .await
+            .context("Invalid Voice Monkey response.")?;
+        ensure!(
+            result["success"] == true,
+            "Voice Monkey did not confirm the announcement. Check the v3 token and device ID."
+        );
+        Ok(())
+    }
+}
 
 fn get(c: &Connection, key: &str) -> Result<Option<String>> {
     Ok(
@@ -22,8 +71,12 @@ pub fn today() -> String {
     Utc::now().with_timezone(&New_York).date_naive().to_string()
 }
 
-pub async fn dispatch(db: &Db, bot: &Bot, http: &Client) -> Result<()> {
-    let voice = setting("VOICE_MONKEY_TOKEN").zip(setting("VOICE_MONKEY_DEVICE"));
+pub async fn dispatch(
+    db: &Db,
+    bot: &Bot,
+    http: &Client,
+    voice: Option<&VoiceMonkey>,
+) -> Result<()> {
     let mask = i64::from(bot.enabled()) + 2 * i64::from(voice.is_some());
     if mask == 0 {
         return Ok(());
@@ -44,12 +97,8 @@ pub async fn dispatch(db: &Db, bot: &Bot, http: &Client) -> Result<()> {
             }
             let ok = if channel == 1 {
                 bot.dm(&message).await.is_ok()
-            } else if let Some((token, device)) = &voice {
-                http.post("https://api-v3.voicemonkey.io/announce")
-                    .json(&json!({"token":token,"device":device,"speech":message}))
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status().is_success())
+            } else if let Some(voice) = voice {
+                voice.announce(http, &message).await.is_ok()
             } else {
                 false
             };

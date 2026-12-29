@@ -2,6 +2,7 @@ mod db;
 mod delivery;
 mod discord;
 mod import;
+mod simplefin;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -91,6 +92,11 @@ async fn main() -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let bot = discord::Bot::new(http.clone(), preview);
+    let voice = if preview {
+        None
+    } else {
+        delivery::VoiceMonkey::configured()
+    };
     let updates = updates::Updates::new(
         http.clone(),
         setting("LIFE_OS_REPO").unwrap_or_else(|| "JosephAS03/LifeOS".into()),
@@ -101,8 +107,14 @@ async fn main() -> Result<()> {
         },
     )?;
     let app = web::App {
+        simplefin: if preview {
+            None
+        } else {
+            simplefin::SimpleFin::configured()
+        },
         db: db.clone(),
         bot: bot.clone(),
+        voice: voice.clone(),
         updates: updates.clone(),
         setup_code,
         preview,
@@ -117,17 +129,17 @@ async fn main() -> Result<()> {
         let (db, http) = (db.clone(), http.clone());
         tokio::spawn(async move {
             loop {
-                if let Err(e) = delivery::dispatch(&db, &bot, &http).await {
+                if let Err(e) = delivery::dispatch(&db, &bot, &http, voice.as_ref()).await {
                     eprintln!("[alerts] {e}")
                 }
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
-        if setting("SIMPLEFIN_ACCESS_URL").is_some() {
+        if let Some(simplefin) = app.simplefin.clone() {
             let (db, http) = (app.db.clone(), app.http.clone());
             tokio::spawn(async move {
                 loop {
-                    if import::sync(&db, &http).await.is_err() {
+                    if simplefin.sync(&db, &http).await.is_err() {
                         eprintln!("[finance] sync failed");
                     }
                     tokio::time::sleep(Duration::from_secs(23 * 3600)).await;

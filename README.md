@@ -20,6 +20,8 @@ Use stable Rust with a native C compiler (bundled SQLite). Run `cargo test --loc
 
 ## Discord and alerts
 
+In **System > Notifications**, **Test Discord** sends a private DM to the configured owner. **Test Voice Monkey** requests a spoken announcement on the configured speaker. Each button contacts only its named service, without scheduling a reminder. An accepted announcement does not confirm that the speaker played it. Both tests are disabled in preview.
+
 Set `DISCORD_TOKEN` and `DISCORD_USER_ID` (the owner's numeric Discord ID, not the application ID). Invite the application with the bot and applications.commands scopes, enable DMs from the bot, and restart LifeOS. `DISCORD_CLIENT_ID` is an optional consistency check. Set `DISCORD_GUILD_ID` for guild registration or omit for global registration. Check **System** for connection status. No webhook, WordPress account, OAuth redirect, or separate command registration script is required.
 
 - Commands: `/today`, `/moment`, `/mood`, `/task-add`, `/task-done`, `/task-snooze`, `/health-summary`, `/finance-recent`, `/message-me`. Only the configured owner may read or write data. Replies are private.
@@ -34,7 +36,9 @@ To publish, bump the version in Cargo.toml, refresh Cargo.lock, commit the code 
 ## Health and finance
 
 - Set `HEALTH_BRIDGE_SECRET` to enable `POST /health/import`. Supply `X-LifeOS-Timestamp` (RFC 3339), `X-LifeOS-Nonce` (unique), and `X-LifeOS-Signature` (hex HMAC SHA-256 of `{timestamp}.{nonce}.POST./health/import.{rawBody}`). Send JSON with a source and records, e.g. `{"source":"phone","records":[{"source_id":"sample-1","type":"step_count","start_at":"2026-05-12T15:00:00Z","value":100}]}`. Use start_at and end_at for sleep_interval.
-- Enter finance transactions manually or set `SIMPLEFIN_ACCESS_URL` to an existing HTTPS access URL, **not** a setup token. LifeOS imports posted transactions on startup and every 23 hours, or via Finance > Sync. The console displays USD.
+- For SimpleFIN Bridge, paste your setup token into `SIMPLEFIN_SETUP_TOKEN` on the server and restart. If you already entered a token in `SIMPLEFIN_ACCESS_URL`, leave it there. Both settings accept a setup token or an existing access URL; the setup setting takes priority. Use only one.
+- LifeOS exchanges a new Bridge token once and stores the encrypted access credential in SQLite. Keep the same environment value for subsequent restarts, and back it up separately from the database. Revoking a connection or losing the saved credential requires a fresh token. To disconnect, revoke access at SimpleFIN Bridge and clear both settings before restarting.
+- Finance syncs the last 90 days of posted transactions on startup, every 23 hours, or via **Finance > Sync**. The latest result appears above the transaction list. The console displays USD. See the [SimpleFIN protocol](https://www.simplefin.org/protocol.html) for details.
 
 ## Optional one-time migration
 

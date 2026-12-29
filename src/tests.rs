@@ -11,8 +11,10 @@ use tower::ServiceExt;
 fn app() -> web::App {
     let http = reqwest::Client::new();
     web::App {
+        simplefin: None,
         db: db::Db::open(":memory:", UTC).unwrap(),
         bot: discord::Bot::new(http.clone(), true),
+        voice: None,
         updates: updates::Updates::new(http.clone(), "owner/repo".into(), None).unwrap(),
         setup_code: Some("owner-only".into()),
         preview: true,
@@ -41,6 +43,78 @@ async fn request(app: &Router, path: &str, cookie: &str, body: Value) -> (u16, S
         .unwrap_or_default();
     let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
     (status, cookie, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn integration_tests_are_private_and_use_configured_destinations() -> Result<()> {
+    use axum::{routing::post, Json};
+    let mut state = app();
+    let cookie = "lifeos=test";
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("test".into(), db::now() + 300);
+    let discord_path = "integrations/discord/test";
+    let voice_path = "integrations/voice-monkey/test";
+    let preview = web::router(state.clone());
+    for path in [discord_path, voice_path] {
+        assert_eq!(request(&preview, path, "", json!({})).await.0, 401);
+        assert_eq!(request(&preview, path, cookie, json!({})).await.0, 403);
+    }
+    state.preview = false;
+    let empty = web::router(state.clone());
+    for path in [discord_path, voice_path] {
+        assert_eq!(request(&empty, path, cookie, json!({})).await.0, 409);
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mock = Router::new().route(
+        "/{*path}",
+        post(
+            move |uri: axum::http::Uri, Json(data): Json<Value>| async move {
+                tx.send((uri.to_string(), data)).unwrap();
+                match uri.path() {
+                    "/announce" => Json(json!({"success":true})),
+                    "/reject" => Json(json!({"success":false,"message":"fake-secret"})),
+                    _ => Json(json!({"id":"123"})),
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    state.bot = discord::Bot::mock(state.http.clone(), endpoint.clone());
+    state.voice = Some(delivery::VoiceMonkey::mock(format!("{endpoint}/announce")));
+    let api = web::router(state.clone());
+    let payload = json!({"device":"other","recipient_id":"other","message":"arbitrary"});
+    assert_eq!(
+        request(&api, discord_path, cookie, payload.clone()).await.0,
+        200
+    );
+    assert_eq!(rx.try_recv()?.1["recipient_id"], "999");
+    let (path, message) = rx.try_recv()?;
+    assert_eq!(path, "/channels/123/messages");
+    assert!(message["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("LifeOS test:"));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(request(&api, voice_path, cookie, payload).await.0, 200);
+    let (path, message) = rx.try_recv()?;
+    assert_eq!(path, "/announce");
+    assert_eq!(message["device"], "speaker");
+    assert_eq!(message["token"], "fake-secret");
+    assert!(message["speech"]
+        .as_str()
+        .unwrap()
+        .contains("test announcement"));
+    assert!(rx.try_recv().is_err());
+    state.voice = Some(delivery::VoiceMonkey::mock(format!("{endpoint}/reject")));
+    let (status, _, result) = request(&web::router(state), voice_path, cookie, json!({})).await;
+    assert_eq!(status, 502);
+    assert!(!result.to_string().contains("fake-secret"));
+    Ok(())
 }
 
 #[tokio::test]

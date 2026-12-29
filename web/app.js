@@ -12,6 +12,7 @@ const pages = {
 const nav = () => Object.keys(pages).includes(location.hash.slice(1)) ? location.hash.slice(1) : 'today';
 let data, page, seq=0, timer, busy=0, writes=Promise.resolve();
 let selected=new Set(), sort='', direction=1;
+const tests=new Map();
 const now = () => Math.floor(Date.now()/1000);
 const stamp = (ts,fmt={month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) =>
   ts ? new Date(ts*1000).toLocaleString('en-US',fmt) : 'None';
@@ -24,7 +25,7 @@ function toast(msg){
   clearTimeout(timer); timer=setTimeout(()=>o.hidden=true,5000);
 }
 function signedOut(){
-  seq++; data=null; page=null; selected.clear();
+  seq++; data=null; page=null; selected.clear();tests.clear();
   $('dialog').close(); $('main').replaceChildren(); $('#console').hidden=true;$('#editor').replaceChildren();
   $('#login').reset(); $('#auth').hidden=false; $('#change').hidden=true;
   $('#credentials').hidden=false; $('#loginError').hidden=true;
@@ -120,9 +121,37 @@ function checklist(){
   return title('Tasks',btn('add','plus','Add task','primary'))+
     ([...groups.values()].map(ts=>`<section class="group">${check(ts,true)}${ts.map(t=>check([t])).join('')}</section>`).join('')||empty('list-checks','No visible tasks'));
 }
+function integration(id,name,symbol,status){
+  const result=tests.get(id);
+  const pending=result?.pending;
+  return `<div class="integration">
+    <div><strong>${name}</strong><small>${esc(data.preview?'Disabled in preview':status)}</small></div>
+    <button type="button" data-test="${id}" ${pending||data.preview?'disabled':''} aria-busy="${!!pending}">
+      ${icon(symbol)}${pending?'Sending...':'Test '+name}
+    </button>
+    <p role="status" class="${result?.error?'danger':'positive'}">${esc(result?.message)}</p>
+  </div>`;
+}
+async function testIntegration(id){
+  if(data.preview||tests.get(id)?.pending)return;
+  const test={pending:true};
+  tests.set(id,test);busy++;
+  render();
+  try {
+    const response=await api('integrations/'+id+'/test',{});
+    test.message=response.message;
+  }catch(e){test.error=true;test.message=e.message;}
+  finally{
+    busy--;test.pending=false;
+    if(page==='settings'&&data)render();
+  }
+}
 function system(){
   const g=data.github, url='https://github.com/'+esc(g.repo);
   return title('System')+`<section class="system">
+    <h2>${icon('radio')} Notifications</h2>
+    ${integration('discord','Discord','message-square',data.discord)}
+    ${integration('voice-monkey','Voice Monkey','send',data.voice_monkey?'Configured':'Not configured')}
     <div class="heading"><h2>${icon('github')} GitHub updates</h2>${btn('check','refresh-cw',g.checking?'Checking...':'Check now','primary')}</div>
     <dl><dt>Repository</dt><dd><a href="${url}" target="_blank" rel="noopener">${esc(g.repo)} ${icon('arrow-up-right')}</a></dd>
     <dt>Installed</dt><dd>v${esc(g.installed)}</dd>
@@ -130,7 +159,7 @@ function system(){
     <dt>Automatic check</dt><dd>Every 5 minutes</dd><dt>Last checked</dt><dd>${g.checked?stamp(g.checked,{dateStyle:'medium',timeStyle:'medium'}):'Pending'}</dd>
     <dt>Status</dt><dd>${esc(g.error || (g.checking?'Checking...':g.available?'Update available':g.latest?'Up to date':'Pending'))}</dd></dl>
     <h2>${icon('server')} Console</h2>
-    <dl><dt>Discord</dt><dd>${esc(data.discord)}</dd><dt>Time zone</dt><dd>${esc(data.zone)}</dd>
+    <dl><dt>Time zone</dt><dd>${esc(data.zone)}</dd>
     <dt>Storage</dt><dd>SQLite${data.preview?' (local preview)':''}</dd><dt>SimpleFIN</dt><dd>${data.simplefin?'Configured':'Not configured'}</dd></dl></section>`;
 }
 const management = () => page==='manage'||page==='rules';
@@ -151,6 +180,16 @@ const renderCell=(k,v)=>{
   if(dictionary[k])return '<span class="'+(v?'positive':'muted')+'">'+dictionary[k][+!!v]+'</span>';
   return esc(v);
 };
+function financeStatus(){
+  const s=data.finance_sync;
+  if(!s)return '';
+  const message=s.running?'Syncing...':s.error||
+    `${s.accounts} accounts, ${s.posted} posted transactions, ${s.inserted} new.`;
+  return `<div class="finance-status" role="status"><strong>SimpleFIN</strong>
+    ${s.at?'<time>'+stamp(s.at)+'</time>':''}
+    <p class="${s.error?'danger':''}">${esc(message)}</p>
+    ${s.warning?'<p class="danger">'+esc(s.warning)+'</p>':''}</div>`;
+}
 function table(){
   const cols=tables[page], bulk=management(), recurring=page==='rules';
   const rows=data[bulk?collection():page==='mood'?'moods':page].slice();
@@ -161,6 +200,7 @@ function table(){
     (page==='finance'&&data.simplefin?btn('sync','refresh-cw','Sync'):'')+
     btn('add','plus',({manage:'Add tasks',rules:'Add schedules',reminders:'Schedule message',mood:'Log mood',health:'Log metric',finance:'Add transaction'})[page],'primary');
   let html=title(pages[page][0],tools);
+  if(page==='finance')html+=financeStatus();
   if(!rows.length)return html+empty(pages[page][1],'No entries yet');
   if(bulk)html+=`<div class="actions toolbar"><strong>${selected.size} selected</strong>
     ${btn('edit','pencil','Edit')}${recurring?btn('pause','pause','Pause')+btn('resume','play','Resume'):btn('complete','check','Complete')+btn('reopen','circle-dashed','Reopen')}
@@ -186,6 +226,7 @@ function render(){
   $('main').innerHTML=({today:dashboard,tasks:checklist,settings:system,timeline:()=>title('Timeline')+activity(data.timeline)})[page]?.()??table();
   if($('.scroll'))$('.scroll').scrollLeft=offset;
   document.querySelectorAll('.toolbar button').forEach(b=>b.disabled=!selected.size);
+  if($('[data-action="sync"]'))$('[data-action="sync"]').disabled=!!data.finance_sync?.running;
   if($('#all'))$('#all').indeterminate=selected.size>0&&!$('#all').checked;
 }
 function field(label,name,type='text',value='',attrs=''){
@@ -253,6 +294,7 @@ document.addEventListener('click',async e=>{
   const b=e.target.closest('button');
   if(e.target.closest('nav a'))document.body.classList.remove('expanded');
   if(!b)return;
+  if(b.dataset.test)return testIntegration(b.dataset.test);
   if(b.dataset.check)return toggle(b);
   if(b.dataset.sort){direction=sort===b.dataset.sort?-direction:1;sort=b.dataset.sort;render();return;}
   const action=b.dataset.action;
@@ -271,7 +313,15 @@ document.addEventListener('click',async e=>{
       const g=await api('updates/check',{});
       toast(g.error|| (g.available?'Update available':'Release check complete'));
     }else if(action==='sync'){
-      const result=await api('finance/sync',{});toast(result.inserted+' transactions added');
+      b.textContent='Syncing...';
+      try{
+        const result=await api('finance/sync',{});
+        toast(result.warning||result.inserted+' transactions added');
+      }finally{
+        b.innerHTML=icon('refresh-cw')+'Sync';
+        if(data)await refresh();
+      }
+      return;
     }else if(action.startsWith('cancel:'))await api('cancel',{id:Number(action.split(':')[1])});
     else{await api(collection()+'/'+action,{ids});selected.clear();}
     await refresh();

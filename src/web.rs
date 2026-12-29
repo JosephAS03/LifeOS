@@ -27,8 +27,10 @@ use std::{
 
 #[derive(Clone)]
 pub struct App {
+    pub simplefin: Option<crate::simplefin::SimpleFin>,
     pub db: Db,
     pub bot: Bot,
+    pub voice: Option<delivery::VoiceMonkey>,
     pub updates: Updates,
     pub setup_code: Option<String>,
     pub preview: bool,
@@ -202,9 +204,57 @@ async fn state(State(app): State<App>, Query(view): Query<View>) -> Api {
         .await?;
     data["github"] = json!(app.updates.status().await);
     data["discord"] = json!(app.bot.status.read().await.as_str());
+    data["voice_monkey"] = json!(app.voice.is_some());
     data["preview"] = json!(app.preview);
-    data["simplefin"] = json!(!app.preview && setting("SIMPLEFIN_ACCESS_URL").is_some());
+    data["simplefin"] = json!(app.simplefin.is_some());
+    if let Some(fin) = &app.simplefin {
+        data["finance_sync"] = fin.status().await;
+    }
     Ok(Json(data))
+}
+async fn test_integration(State(app): State<App>, Path(service): Path<String>) -> Api {
+    if app.preview {
+        return Err(Failure(
+            StatusCode::FORBIDDEN,
+            "Live tests are disabled in preview.".into(),
+        ));
+    }
+    // Never accept destinations, text, or credentials from the browser.
+    let message = match service.as_str() {
+        "discord" => {
+            if !app.bot.enabled() {
+                return Err(Failure(
+                    StatusCode::CONFLICT,
+                    "Set DISCORD_TOKEN and a numeric DISCORD_USER_ID, then restart LifeOS.".into(),
+                ));
+            }
+            app.bot
+                .dm("LifeOS test: Discord direct messages are working.")
+                .await
+                .map_err(|e| Failure(StatusCode::BAD_GATEWAY, e.to_string()))?;
+            "Test DM sent."
+        }
+        "voice-monkey" => {
+            let voice = app.voice.as_ref().ok_or_else(|| {
+                Failure(
+                    StatusCode::CONFLICT,
+                    "Set VOICE_MONKEY_TOKEN and VOICE_MONKEY_DEVICE, then restart LifeOS.".into(),
+                )
+            })?;
+            voice
+                .announce(&app.http, "This is a test announcement from Life OS.")
+                .await
+                .map_err(|e| Failure(StatusCode::BAD_GATEWAY, e.to_string()))?;
+            "Voice Monkey accepted the test announcement."
+        }
+        _ => {
+            return Err(Failure(
+                StatusCode::NOT_FOUND,
+                "Unknown integration.".into(),
+            ))
+        }
+    };
+    Ok(Json(json!({"message":message})))
 }
 async fn update(State(app): State<App>) -> Api {
     // The check must finish even if the browser disconnects.
@@ -243,10 +293,13 @@ async fn record(State(app): State<App>, Path(kind): Path<String>, Json(input): J
     ))
 }
 async fn sync(State(app): State<App>) -> Api {
-    if app.preview {
-        return Err(denied());
-    }
-    Ok(Json(crate::import::sync(&app.db, &app.http).await?))
+    let fin = app.simplefin.context("SimpleFIN is not configured")?;
+    // Completing a one-time claim must not depend on the browser staying connected.
+    Ok(Json(
+        tokio::spawn(async move { fin.sync(&app.db, &app.http).await })
+            .await
+            .context("SimpleFIN sync interrupted")??,
+    ))
 }
 
 async fn bridge(State(app): State<App>, h: HeaderMap, body: Bytes) -> Api {
@@ -294,6 +347,7 @@ pub fn router(app: App) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/state", get(state))
         .route("/api/updates/check", post(update))
+        .route("/api/integrations/{service}/test", post(test_integration))
         .route("/api/finance/sync", post(sync))
         .route("/api/{kind}/{action}", post(edit))
         .route("/api/{domain}", post(record))

@@ -101,6 +101,16 @@ th svg{height:14px;width:14px}
 th:not([aria-sort=none]) button{color:var(--green)}
 tr:hover td{background:#fafbfa}
 .system{max-width:720px}
+.finance-status{padding:12px 0;margin-bottom:16px;border-block:1px solid var(--rule);font-size:14px}
+.finance-status time{margin-left:10px}
+.finance-status p{margin-top:4px}
+.integration{display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px 16px;padding:16px 0;border-bottom:1px solid var(--rule)}
+.integration small{display:block}
+.integration button{min-width:196px;color:var(--green)}
+.integration p{grid-column:1/-1;font-size:14px;overflow-wrap:anywhere}
+.integration p:empty{display:none}
+.integration+.heading{margin-top:36px}
+@media(max-width:450px){.integration{grid-template-columns:1fr}}
 .system h2 svg{color:var(--green);width:23px;height:23px}
 dl{display:grid;grid-template-columns:40% 60%;margin:14px 0 40px}
 dt,dd{padding:14px 0;border-bottom:1px solid var(--rule);overflow-wrap:anywhere}

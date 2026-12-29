@@ -1,6 +1,6 @@
 [package]
 name = "lifeos"
-version = "1.0.0"
+version = "1.0.2"
 edition = "2021"
 publish = false
 
@@ -8,6 +8,7 @@ publish = false
 anyhow = "1"
 argon2 = "0.5"
 axum = "0.8"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 csv = "1"
@@ -15,6 +16,7 @@ dotenvy = "0.15"
 hex = "0.4"
 hmac = "0.12"
 rand = "0.9"
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rusqlite = { version = "0.37", features = ["bundled", "serde_json"] }
 semver = "1"

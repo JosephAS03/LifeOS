@@ -740,11 +740,12 @@ dependencies = [
 
 [[package]]
 name = "lifeos"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "argon2",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "csv",
@@ -753,6 +754,7 @@ dependencies = [
  "hmac",
  "rand 0.9.5",
  "reqwest",
+ "ring",
  "rusqlite",
  "semver",
  "serde",

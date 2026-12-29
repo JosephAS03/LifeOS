@@ -59,6 +59,17 @@ impl Bot {
     pub fn enabled(&self) -> bool {
         !self.token.is_empty() && self.owner.parse::<u64>().unwrap_or(0) > 0
     }
+    #[cfg(test)]
+    pub fn mock(http: Client, endpoint: String) -> Self {
+        Self {
+            token: "test".into(),
+            owner: "999".into(),
+            guild: None,
+            http,
+            endpoint,
+            status: Default::default(),
+        }
+    }
     async fn post(&self, path: &str, payload: Value) -> Result<reqwest::Response> {
         let res = self
             .http
@@ -68,7 +79,12 @@ impl Bot {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("Discord unreachable"))?;
-        ensure!(res.status().is_success(), "Discord HTTP {}", res.status());
+        match res.status().as_u16() {
+            401 => bail!("Discord rejected the bot token. Check DISCORD_TOKEN."),
+            403 => bail!("Discord denied access. Check the bot permissions and DM settings."),
+            429 => bail!("Discord rate limit reached. Try again later."),
+            _ => ensure!(res.status().is_success(), "Discord HTTP {}", res.status()),
+        }
         Ok(res)
     }
     async fn register(&self, id: String) -> Result<()> {
@@ -167,7 +183,8 @@ impl Bot {
             .post("/users/@me/channels", json!({"recipient_id":self.owner}))
             .await?
             .json()
-            .await?;
+            .await
+            .context("Invalid Discord DM channel response.")?;
         let id = channel["id"].as_str().context("Missing DM channel")?;
         self.post(
             &format!("/channels/{id}/messages"),
@@ -383,14 +400,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let bot = Bot {
-            token: "test".into(),
-            owner: "999".into(),
-            guild: None,
-            http: Client::new(),
-            endpoint,
-            status: Default::default(),
-        };
+        let bot = Bot::mock(Client::new(), endpoint);
         let db = Db::open(":memory:", chrono_tz::UTC)?;
         let mut event = json!({"user":{"id":"888"},"id":"1","token":"mock","type":2,
             "data":{"name":"task-add","options":[{"name":"title","value":"Test"}]}});

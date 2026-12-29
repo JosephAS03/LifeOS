@@ -1,51 +1,8 @@
-use crate::{
-    db::{self, Db},
-    setting,
-};
+use crate::db;
 use anyhow::{ensure, Context, Result};
-use chrono::DateTime;
 use rusqlite::{params, Connection};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{collections::HashMap, path::Path};
-
-pub async fn sync(db: &Db, http: &reqwest::Client) -> Result<Value> {
-    let access = setting("SIMPLEFIN_ACCESS_URL").context("SimpleFIN is not configured")?;
-    let mut url = reqwest::Url::parse(&format!("{}/accounts", access.trim_end_matches('/')))
-        .context("Invalid SimpleFIN URL")?;
-    ensure!(
-        url.scheme() == "https" && url.password().is_some(),
-        "Expected a SimpleFIN access URL"
-    );
-    url.query_pairs_mut()
-        .append_pair("start-date", &(db::now() - 90 * 86400).to_string());
-    let response = http
-        .get(url)
-        .send()
-        .await
-        .ok()
-        .filter(|r| r.status().is_success())
-        .context("SimpleFIN sync failed")?;
-    let body = response
-        .json::<Value>()
-        .await
-        .ok()
-        .context("Unexpected SimpleFIN response")?;
-    let tz = db.1;
-    db.run(move|c|{
-        let mut inserted=0;
-        for a in body["accounts"].as_array().context("No accounts returned")?{
-            for t in a["transactions"].as_array().into_iter().flatten(){
-                if t["pending"]==true{continue}
-                let date=DateTime::from_timestamp(t["posted"].as_i64().context("Missing posting time")?,0).context("Invalid posting time")?.with_timezone(&tz).date_naive();
-                let amount=t["amount"].as_str().context("Missing amount")?.parse::<f64>()?;
-                let row=json!({"name":t["description"],"date":date,"amount":amount,"account":a["name"],
-                    "key":format!("{}:{}",a["id"].as_str().context("Missing account ID")?,t["id"].as_str().context("Missing transaction ID")?)});
-                inserted+=db::record(c,"finance",&row,tz)?["inserted"].as_u64().unwrap_or_default();
-            }
-        }
-        Ok(json!({"inserted":inserted}))
-    }).await
-}
 
 pub fn migrate(c: &Connection, dir: &Path, owner: &str) -> Result<usize> {
     let mut groups = HashMap::new();
