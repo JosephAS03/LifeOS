@@ -25,7 +25,7 @@ function toast(msg){
 }
 function signedOut(){
   seq++; data=null; page=null; selected.clear();
-  $('dialog').close(); $('main').replaceChildren(); $('#console').hidden=true;
+  $('dialog').close(); $('main').replaceChildren(); $('#console').hidden=true;$('#editor').replaceChildren();
   $('#login').reset(); $('#auth').hidden=false; $('#change').hidden=true;
   $('#credentials').hidden=false; $('#loginError').hidden=true;
   $('#login h1').textContent='Sign in'; $('#login button').innerHTML='Sign in '+icon('move-right');
@@ -155,7 +155,8 @@ function table(){
   const cols=tables[page], bulk=management(), recurring=page==='rules';
   const rows=data[bulk?collection():page==='mood'?'moods':page].slice();
   for(const id of selected)if(!rows.some(r=>r.id===id))selected.delete(id);
-  if(sort)rows.sort((a,b)=>direction*String(a[sort]??'').localeCompare(String(b[sort]??''),'en',{numeric:true,sensitivity:'base'}));
+  if(sort)rows.sort((a,b)=>direction*(typeof a[sort]==='number'&&typeof b[sort]==='number'?a[sort]-b[sort]:
+    String(a[sort]??'').localeCompare(String(b[sort]??''),'en',{numeric:true,sensitivity:'base'})));
   const tools=(recurring&&rows.length?btn('clear','trash-2','Clear all','danger'):'')+
     (page==='finance'&&data.simplefin?btn('sync','refresh-cw','Sync'):'')+
     btn('add','plus',({manage:'Add tasks',rules:'Add schedules',reminders:'Schedule message',mood:'Log mood',health:'Log metric',finance:'Add transaction'})[page],'primary');
