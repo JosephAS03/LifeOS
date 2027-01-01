@@ -313,9 +313,9 @@ async fn user_access_and_password_reset() -> Result<()> {
         .lock()
         .unwrap()
         .insert("test".into(), (db::now() + 300, web::Role::Admin));
-    let router = web::router(state);
+    let router = web::router(state.clone());
     let admin = "lifeos=test";
-    let login = json!({"username":"user","password":"test-only-user-pass"});
+    let login = json!({"username":"localtester","password":"test-only-user-pass"});
     assert_eq!(
         request(
             &router,
@@ -327,9 +327,38 @@ async fn user_access_and_password_reset() -> Result<()> {
         .0,
         401
     );
+    let bootstrap = json!({"username":"User","password":"user"});
+    let (_, cookie, setup) = request(&router, "login", "", bootstrap.clone()).await;
+    assert!(cookie.is_empty() && setup["profile"] == true && setup["code"] == true);
+    let mut profile = bootstrap.clone();
+    profile["name"] = json!("Local Tester");
+    profile["new_username"] = json!("localtester");
+    profile["new_password"] = login["password"].clone();
+    assert_eq!(request(&router, "login", "", profile.clone()).await.0, 403);
+    profile["code"] = request(&router, "admin/user/setup", admin, json!({}))
+        .await
+        .2["code"]
+        .clone();
+    state
+        .db
+        .run(|c| delivery::set(c, "user_setup_until", "1"))
+        .await?;
+    assert_eq!(request(&router, "login", "", profile.clone()).await.0, 403);
+    profile["code"] = request(&router, "admin/user/setup", admin, json!({}))
+        .await
+        .2["code"]
+        .clone();
+    profile["new_username"] = json!("Admin");
+    assert_eq!(request(&router, "login", "", profile.clone()).await.0, 400);
+    profile["new_username"] = json!("LocalTester");
+    assert_eq!(request(&router, "login", "", profile.clone()).await.0, 200);
+    assert_eq!(request(&router, "login", "", profile).await.0, 401);
+    assert_eq!(request(&router, "login", "", bootstrap).await.0, 401);
     assert_eq!(
-        request(&router, "admin/user", admin, login.clone()).await.0,
-        200
+        request(&router, "admin/user/setup", admin, json!({}))
+            .await
+            .0,
+        400
     );
     let (code, cookie, _) = request(&router, "login", "", login).await;
     assert_eq!(code, 200);
@@ -340,6 +369,7 @@ async fn user_access_and_password_reset() -> Result<()> {
         "tasks/edit",
         "updates/install",
         "admin/user",
+        "admin/user/setup",
         "integrations/discord/test",
     ] {
         assert_eq!(
@@ -392,6 +422,8 @@ async fn user_access_and_password_reset() -> Result<()> {
     .await
     .2;
     assert_eq!(state["role"], "user");
+    assert_eq!(state["user_name"], "Local Tester");
+    assert_eq!(state["user_username"], "LocalTester");
     assert_eq!(state["rules"], json!([]));
     assert!(
         state["github"].is_null()

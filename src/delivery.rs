@@ -55,7 +55,7 @@ impl VoiceMonkey {
     }
 }
 
-fn get(c: &Connection, key: &str) -> Result<Option<String>> {
+pub fn get(c: &Connection, key: &str) -> Result<Option<String>> {
     Ok(
         c.query_row("SELECT value FROM settings WHERE key=?", [key], |r| {
             r.get(0)

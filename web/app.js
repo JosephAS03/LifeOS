@@ -46,6 +46,7 @@ function signedOut(){
   seq++; data=null; page=null; selected.clear();tests.clear();
   $('dialog').close(); $('main').replaceChildren(); $('#console').hidden=true;$('#editor').replaceChildren();
   $('#login').reset(); $('#auth').hidden=false; $('#change').hidden=true;
+  $('#back-login').hidden=true;
   $('#credentials').hidden=false; $('#loginError').hidden=true;
   $('#login h1').textContent='Sign in'; $('#login button').innerHTML='Sign in '+icon('move-right');
 }
@@ -59,6 +60,7 @@ async function api(path,body){
   }
   return out;
 }
+$('#back-login').onclick=signedOut;
 $('#login').onsubmit=async event=>{
   event.preventDefault();
   const form=event.target, button=$('#login button'), err=$('#loginError');
@@ -71,7 +73,11 @@ $('#login').onsubmit=async event=>{
     const res=await api('login',input);
     if(res.change){
       $('#credentials').hidden=true; $('#change').hidden=false; $('#code').hidden=!res.code;
-      $('#login h1').textContent='Set a new password'; button.innerHTML='Save and sign in '+icon('check');
+      $('#profile').hidden=!res.profile;
+      $('#back-login').hidden=false;
+      $('#code span').textContent=res.profile?'Setup code from admin > System':'Server setup code';
+      $('#login h1').textContent=res.profile?'Set up your account':'Set a new password';
+      button.innerHTML='Save and sign in '+icon('check');
       form.elements[res.code?'code':'new_password'].focus();
     }else{form.reset();await refresh();}
   }catch(e){ err.hidden=false; err.textContent=e.message; }
@@ -126,7 +132,7 @@ function dashboard(){
   const mood=data.moods[0],reminder=data.reminders.find(r=>r.frequency||!r.sent);
   return `<div class="welcome">
       <p>${icon('calendar-days')}${stamp(now(),{weekday:'long',month:'long',day:'numeric'})}</p>
-      <h1>Good ${h<12?'morning':h<18?'afternoon':'evening'}, ${esc(data.role)}</h1>
+      <h1>Good ${h<12?'morning':h<18?'afternoon':'evening'}, ${esc(data.role==='admin'?'admin':data.user_name||data.role)}</h1>
       <div>${done} of ${list.length} tasks complete</div>
       <progress value="${done}" max="${list.length||1}"></progress>
     </div>
@@ -303,9 +309,21 @@ async function installUpdate(version){
     busy--;
   }
 }
+async function userCode(){
+  const form=$('#editor');
+  try{
+    const {code}=await api('admin/user/setup',{});
+    if(!data||page!=='settings')return;
+    form.innerHTML=`<h2>User setup code</h2><p class="update-note">Valid for 15 minutes. User access includes finances, health, mood and timeline.</p>
+      ${field('One-time code','setup','text',code,'readonly')}
+      <div class="actions">${btn('close','x','Close')}</div>`;
+    form.onsubmit=e=>e.preventDefault();
+    $('dialog').showModal();form.elements.setup.select();
+  }catch(e){toast(e.message);}
+}
 function userPassword(){
   const form=$('#editor');
-  form.innerHTML=`<h2>${data.user_configured?'Reset':'Set'} password for user</h2>
+  form.innerHTML=`<h2>Reset password for ${esc(data.user_username)}</h2>
     <p class="update-note">Access includes finances, health, mood, timeline and everyday tasks.</p>
     ${field('New password','password','password','','required minlength="12" autocomplete="new-password"')}
     ${field('Confirm password','confirm','password','','required autocomplete="new-password"')}
@@ -324,7 +342,7 @@ function userPassword(){
   };
   $('dialog').showModal();
 }
-$('dialog').addEventListener('close',()=>$('#editor').reset());
+$('dialog').addEventListener('close',()=>{if(!$('dialog').open)$('#editor').replaceChildren();});
 function system(){
   const g=data.github, url='https://github.com/'+esc(g.repo);
   const blocker=updateBlocker(g);
@@ -346,8 +364,8 @@ function system(){
     <dt>Automatic check</dt><dd>Every 5 minutes</dd><dt>Last checked</dt><dd>${g.checked?stamp(g.checked,{dateStyle:'medium',timeStyle:'medium'}):'Pending'}</dd>
     <dt>Status</dt><dd>${esc(g.error || (g.installing?'Installing...':g.checking?'Checking...':g.available?'Update available':g.latest?'Up to date':'Pending'))}</dd></dl>
     <h2>${icon('lock-keyhole')} User account</h2>
-    <div class="integration"><div><strong>user</strong><small>${data.user_configured?'Active':'Not configured'}</small></div>
-      ${btn('user-password','lock-keyhole',data.user_configured?'Reset password':'Set password')}</div>
+    <div class="integration"><div><strong>${esc(data.user_name||'User')}</strong><small>${data.user_configured?esc(data.user_username):'First sign-in: User / user'}</small></div>
+      ${data.user_configured?btn('user-password','lock-keyhole','Reset password'):btn('user-code','lock-keyhole','Generate setup code')}</div>
     <h2>${icon('server')} Console</h2>
     <dl><dt>Time zone</dt><dd>${esc(data.zone)}</dd>
     <dt>Storage</dt><dd>SQLite${data.preview?' (local preview)':''}</dd><dt>SimpleFIN</dt><dd>${data.simplefin?'Configured':'Not configured'}</dd></dl></section>`;
@@ -434,7 +452,8 @@ function render(){
   $('nav').innerHTML=Object.entries(pages).filter(([id])=>admin||!adminPage(id)).map(([id,[label,i]])=>
     (id==='health'?'<small>Personal</small>':id==='manage'?'<small>Administration</small>':'')+
     `<a href="#${id}" class="${section===id?'current':''}">${icon(i)}${label}${id==='tasks'?'<small>'+visible().filter(t=>!t.completed).length+'</small>':''}</a>`).join('');
-  $('#session').innerHTML=(admin?'<b>A</b><div>admin<small>Administrator</small></div>':'<b>U</b><div>user<small>User</small></div>')+btn('logout','log-out','Sign out','plain');
+  const display=admin?'admin':data.user_name||'User';
+  $('#session').innerHTML='<b>'+esc([...display][0].toUpperCase())+'</b><div>'+esc(display)+'<small>'+(admin?'Administrator':'User')+'</small></div>'+btn('logout','log-out','Sign out','plain');
   $('#crumb').innerHTML='Console '+icon('chevron-right')+pages[section][0];
   $('#status').innerHTML=admin?`<a href="#settings">${g.available?'Update available':'v'+esc(g.installed)} ${icon('settings-2')}</a>`:'';
   document.title=pages[section][0]+' | LifeOS';
@@ -525,6 +544,7 @@ document.addEventListener('click',async e=>{
   if(b.dataset.sort){direction=sort===b.dataset.sort?-direction:1;sort=b.dataset.sort;render();return;}
   const action=b.dataset.action;
   if(!action)return;
+  if(action==='user-code')return userCode();
   if(action==='user-password')return userPassword();
   if(['pending','removed'].includes(action)){restoring=action==='removed';selected.clear();return render();}
   if(action==='apply-override'){

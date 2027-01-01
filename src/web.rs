@@ -19,7 +19,7 @@ use axum::{
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -136,11 +136,33 @@ async fn hash_password(new: &str) -> Result<String, Failure> {
     .context("Setup unavailable")?
     .context("Could not secure password")?)
 }
+async fn user_code(State(app): State<App>) -> Api {
+    let _guard = app.auth_lock.lock().await;
+    let code = hex::encode(rand::random::<[u8; 12]>());
+    let digest = hex::encode(Sha256::digest(code.as_bytes()));
+    app.db
+        .run(move |c| {
+            anyhow::ensure!(
+                user_hash(c)?.is_none(),
+                "The user account is already active."
+            );
+            delivery::set(c, "user_setup", &digest)?;
+            delivery::set(c, "user_setup_until", &(db::now() + 900).to_string())
+        })
+        .await?;
+    Ok(Json(json!({"code":code})))
+}
 async fn set_user(State(app): State<App>, Json(input): Json<Value>) -> Api {
     let _guard = app.auth_lock.lock().await;
     let hash = hash_password(input["password"].as_str().unwrap_or_default()).await?;
     app.db
-        .run(move |c| delivery::set(c, "user_hash", &hash))
+        .run(move |c| {
+            anyhow::ensure!(
+                user_hash(c)?.is_some(),
+                "Finish user setup before resetting the password."
+            );
+            delivery::set(c, "user_hash", &hash)
+        })
         .await?;
     app.sessions
         .lock()
@@ -158,18 +180,26 @@ async fn login(
             "Please try again shortly.".into(),
         )
     })?;
-    let role = if data["username"] == "user" {
-        Role::User
-    } else {
+    let username = data["username"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let role = if username == "admin" {
         Role::Admin
+    } else {
+        Role::User
     };
-    let hash = app
+    let (hash, expected) = app
         .db
         .run(move |c| {
             if role == Role::Admin {
-                password_hash(c)
+                Ok((password_hash(c)?, "admin".to_string()))
             } else {
-                user_hash(c)
+                Ok((
+                    user_hash(c)?,
+                    delivery::get(c, "user_username")?.unwrap_or_else(|| "User".to_owned()),
+                ))
             }
         })
         .await?;
@@ -181,11 +211,18 @@ async fn login(
                 .verify_password(password.as_bytes(), &h)
                 .is_ok()
         }),
-        None => role == Role::Admin && password == "password",
+        None => {
+            password
+                == if role == Role::Admin {
+                    "password"
+                } else {
+                    "user"
+                }
+        }
     })
     .await
     .context("Sign in unavailable")?;
-    if !matches!(data["username"].as_str(), Some("admin" | "user")) || !valid {
+    if !username.eq_ignore_ascii_case(&expected) || !valid {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         return Err(Failure(
             StatusCode::UNAUTHORIZED,
@@ -196,13 +233,49 @@ async fn login(
         let Some(new) = data["new_password"].as_str() else {
             return Ok((
                 HeaderMap::new(),
-                Json(json!({"change":true,"code":app.setup_code.is_some()})),
+                Json(
+                    json!({"change":true,"profile":role==Role::User,"code":role==Role::User || app.setup_code.is_some()}),
+                ),
             ));
         };
-        if app
-            .setup_code
-            .as_ref()
-            .is_some_and(|code| data["code"] != *code)
+        let profile = if role == Role::User {
+            // Public bootstrap credentials can open the form but must never grant workspace access.
+            let code = data["code"].as_str().unwrap_or_default().trim();
+            let digest = hex::encode(Sha256::digest(code.as_bytes()));
+            let valid_code = app
+                .db
+                .run(move |c| {
+                    Ok(delivery::get(c, "user_setup")? == Some(digest)
+                        && delivery::get(c, "user_setup_until")?
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .is_some_and(|end| end > db::now()))
+                })
+                .await?;
+            if !valid_code {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                return Err(Failure(
+                    StatusCode::FORBIDDEN,
+                    "Generate a fresh setup code in the admin System page.".into(),
+                ));
+            }
+            let name = db::text(data["name"].as_str().unwrap_or_default(), 80)?;
+            let username = db::text(data["new_username"].as_str().unwrap_or_default(), 64)?;
+            if username.eq_ignore_ascii_case("admin")
+                || !username
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(Failure(StatusCode::BAD_REQUEST,"Choose a username other than admin using letters, numbers, dots, underscores or hyphens.".into()));
+            }
+            Some((name, username))
+        } else {
+            None
+        };
+        if role == Role::Admin
+            && app
+                .setup_code
+                .as_ref()
+                .is_some_and(|code| data["code"] != *code)
         {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             return Err(Failure(
@@ -213,7 +286,17 @@ async fn login(
         let hash = hash_password(new).await?;
         app.db
             .run(move |c| {
-                c.execute("INSERT INTO settings VALUES ('admin_hash',?)", [hash])?;
+                if let Some((name, username)) = profile {
+                    c.execute("INSERT INTO settings VALUES ('user_hash',?)", [hash])?;
+                    delivery::set(c, "user_name", &name)?;
+                    delivery::set(c, "user_username", &username)?;
+                    c.execute(
+                        "DELETE FROM settings WHERE key IN ('user_setup','user_setup_until')",
+                        [],
+                    )?;
+                } else {
+                    c.execute("INSERT INTO settings VALUES ('admin_hash',?)", [hash])?;
+                }
                 Ok(())
             })
             .await?;
@@ -233,22 +316,10 @@ async fn login(
     Ok((headers, Json(json!({"ok":true}))))
 }
 fn user_hash(c: &rusqlite::Connection) -> Result<Option<String>> {
-    use rusqlite::OptionalExtension;
-    Ok(c.query_row(
-        "SELECT value FROM settings WHERE key='user_hash'",
-        [],
-        |r| r.get(0),
-    )
-    .optional()?)
+    delivery::get(c, "user_hash")
 }
 pub fn password_hash(c: &rusqlite::Connection) -> Result<Option<String>> {
-    use rusqlite::OptionalExtension;
-    Ok(c.query_row(
-        "SELECT value FROM settings WHERE key='admin_hash'",
-        [],
-        |r| r.get(0),
-    )
-    .optional()?)
+    delivery::get(c, "admin_hash")
 }
 async fn logout(State(app): State<App>, h: HeaderMap) -> impl IntoResponse {
     app.sessions.lock().unwrap().remove(session(&h));
@@ -287,6 +358,8 @@ async fn state(
         .run(move |c| {
             let mut data = db::snapshot(c, tz, view.manage.unwrap_or(false))?;
             data["role"] = json!(if admin { "admin" } else { "user" });
+            data["user_name"] = json!(delivery::get(c, "user_name")?);
+            data["user_username"] = json!(delivery::get(c, "user_username")?);
             if admin {
                 data["user_configured"] = json!(user_hash(c)?.is_some());
             } else {
@@ -498,6 +571,7 @@ pub fn router(app: App) -> Router {
     let api = Router::new()
         .route("/api/login", post(login))
         .route("/api/admin/user", post(set_user))
+        .route("/api/admin/user/setup", post(user_code))
         .route("/api/logout", post(logout))
         .route("/api/state", get(state))
         .route("/api/tasks/override", post(override_today))

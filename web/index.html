@@ -16,12 +16,17 @@
       <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
     </div>
     <div id="change" hidden>
-      <label id="code">Server setup code<input name="code" autocomplete="one-time-code"></label>
+      <label id="code"><span>Server setup code</span><input name="code" autocomplete="one-time-code"></label>
+      <div id="profile" hidden>
+        <label>Name<input name="name" maxlength="80" autocomplete="name"></label>
+        <label>New username<input name="new_username" maxlength="64" autocomplete="username"></label>
+      </div>
       <label>New password<input name="new_password" type="password" autocomplete="new-password" placeholder="At least 12 characters" minlength="12"></label>
       <label>Confirm password<input name="confirm" type="password" autocomplete="new-password"></label>
     </div>
     <p role="alert" id="loginError" hidden></p>
     <button class="primary">Sign in <svg><use href="/icons.svg#move-right"/></svg></button>
+    <button type="button" class="plain" id="back-login" hidden>Back to sign in</button>
   </form>
 </section>
 <div id="console" hidden>
