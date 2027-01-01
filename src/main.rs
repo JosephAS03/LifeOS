@@ -137,7 +137,7 @@ async fn main() -> Result<()> {
                 if let Err(e) = delivery::dispatch(&db, &bot, &http, voice.as_ref()).await {
                     eprintln!("[alerts] {e}")
                 }
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(Duration::from_secs(15)).await;
             }
         });
         if let Some(simplefin) = app.simplefin.clone() {

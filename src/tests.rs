@@ -52,7 +52,7 @@ async fn install_requires_auth_confirmation_and_an_available_release() {
         .sessions
         .lock()
         .unwrap()
-        .insert("tester".into(), db::now() + 120);
+        .insert("tester".into(), (db::now() + 120, web::Role::Admin));
     let preview = web::router(state.clone());
     let path = "updates/install";
     let cookie = "lifeos=tester";
@@ -92,7 +92,7 @@ async fn integration_tests_are_private_and_use_configured_destinations() -> Resu
         .sessions
         .lock()
         .unwrap()
-        .insert("test".into(), db::now() + 300);
+        .insert("test".into(), (db::now() + 300, web::Role::Admin));
     let discord_path = "integrations/discord/test";
     let voice_path = "integrations/voice-monkey/test";
     let preview = web::router(state.clone());
@@ -188,13 +188,378 @@ async fn setup_is_mandatory_and_session_expires_on_logout() {
 }
 
 #[tokio::test]
+async fn reminder_retry_recurrence_and_final_window() -> Result<()> {
+    use axum::{routing::post, Json};
+    let state = app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mock = Router::new().route(
+        "/{*path}",
+        post(
+            move |uri: axum::http::Uri, Json(body): Json<Value>| async move {
+                if uri.path() == "/announce" || uri.path() == "/fail" {
+                    tx.send(("voice", body["speech"].clone())).unwrap();
+                    Json(json!({"success":uri.path()=="/announce"}))
+                } else {
+                    if let Some(msg) = body.get("content") {
+                        tx.send(("discord", msg.clone())).unwrap();
+                    }
+                    Json(json!({"id":"123"}))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let bot = discord::Bot::mock(state.http.clone(), url.clone());
+    let bad = delivery::VoiceMonkey::mock(format!("{url}/fail"));
+    let voice = delivery::VoiceMonkey::mock(format!("{url}/announce"));
+    let due = db::now() - 10;
+    state
+        .db
+        .run(move |c| {
+            delivery::set(c, "login", &delivery::today())?;
+            c.execute_batch(
+                "INSERT INTO tasks(title,category,due,decay,notified,completed) VALUES
+            ('Alpha','One',unixepoch()-2700,1,3,0),('Beta','Two',unixepoch()-2700,1,3,0),
+            ('Done','One',unixepoch()-2700,1,3,1),('Expired','One',unixepoch()-3600,1,0,0),
+            ('Early','One',unixepoch()-2500,1,3,0),('Off','One',unixepoch()-2700,0,3,0);",
+            )?;
+            db::record(
+                c,
+                "reminders",
+                &json!({"message":"Repeat me","due":due,"frequency":"daily","every":2}),
+                UTC,
+            )?;
+            assert!(db::record(
+                c,
+                "reminders",
+                &json!({"message":"Invalid","frequency":"daily","every":0}),
+                UTC
+            )
+            .is_err());
+            Ok(())
+        })
+        .await?;
+    for v in [&bad, &voice, &voice] {
+        delivery::dispatch(&state.db, &bot, &state.http, Some(v)).await?;
+    }
+    let mut received = vec![];
+    while let Ok(pair) = rx.try_recv() {
+        received.push(pair);
+    }
+    for (channel, n) in [("discord", 1), ("voice", 2)] {
+        let messages = received
+            .iter()
+            .filter(|(c, _)| *c == channel)
+            .map(|(_, m)| m.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(messages.len(), 2 * n);
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|s| s.ends_with("Alpha, Beta") && s.starts_with("Final reminder"))
+                .count(),
+            n
+        );
+        assert_eq!(messages.iter().filter(|s| **s == "Repeat me").count(), n);
+    }
+    state
+        .db
+        .run(move |c| {
+            let r = db::snapshot(c, UTC, false)?;
+            assert_eq!(r["reminders"][0]["due"], due + 2 * 86400);
+            assert_eq!(r["reminders"][0]["sent"], 0);
+            db::record(c, "cancel", &json!({"id":1}), UTC)?;
+            assert_eq!(db::snapshot(c, UTC, false)?["reminders"], json!([]));
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn upgrade_preserves_existing_reminders_and_refreshes_checklist() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("old.sqlite");
+    rusqlite::Connection::open(&file)?.execute_batch(
+        "CREATE TABLE reminders(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message TEXT NOT NULL,due INTEGER NOT NULL,sent INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO reminders(message,due) VALUES ('Original',500);
+        CREATE VIEW checklist AS SELECT * FROM tasks;",
+    )?;
+    for _ in 0..2 {
+        let db = db::Db::open(file.to_str().unwrap(), UTC)?;
+        db.run(|c| {
+            c.execute(
+                "INSERT INTO tasks(title,category,due) VALUES('Past','Work',100)",
+                [],
+            )?;
+            let s = db::snapshot(c, UTC, false)?;
+            assert_eq!(s["tasks"], json!([]));
+            assert_eq!(s["reminders"][0]["message"], "Original");
+            assert_eq!(s["reminders"][0]["frequency"], Value::Null);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn user_access_and_password_reset() -> Result<()> {
+    let state = app();
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("test".into(), (db::now() + 300, web::Role::Admin));
+    let router = web::router(state);
+    let admin = "lifeos=test";
+    let login = json!({"username":"user","password":"test-only-user-pass"});
+    assert_eq!(
+        request(
+            &router,
+            "login",
+            "",
+            json!({"username":"user","password":"password"})
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        request(&router, "admin/user", admin, login.clone()).await.0,
+        200
+    );
+    let (code, cookie, _) = request(&router, "login", "", login).await;
+    assert_eq!(code, 200);
+    let user = cookie.split(';').next().unwrap();
+    for path in [
+        "rules/create",
+        "tasks/delete",
+        "tasks/edit",
+        "updates/install",
+        "admin/user",
+        "integrations/discord/test",
+    ] {
+        assert_eq!(
+            request(&router, path, user, json!({})).await.0,
+            403,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        request(&router, "state?manage=true", user, Value::Null)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        request(&router, "tasks/create", user, json!({"titles":["Test"]}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        request(&router, "tasks/complete", user, json!({"ids":[1]}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        request(
+            &router,
+            "tasks/create",
+            admin,
+            json!({"titles":["Old"],"due":200})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        request(&router, "tasks/complete", user, json!({"ids":[2]}))
+            .await
+            .0,
+        400
+    );
+    let state = request(
+        &router,
+        "state?task_summary=true&balances=true",
+        user,
+        Value::Null,
+    )
+    .await
+    .2;
+    assert_eq!(state["role"], "user");
+    assert_eq!(state["rules"], json!([]));
+    assert!(
+        state["github"].is_null()
+            && state["balances"].is_object()
+            && state["task_summary"].is_object()
+    );
+    assert_eq!(
+        request(
+            &router,
+            "admin/user",
+            admin,
+            json!({"password":"replacement-test-only"})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(request(&router, "state", user, Value::Null).await.0, 401);
+    assert_eq!(
+        request(&router, "state", admin, Value::Null).await.2["role"],
+        "admin"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn decay_and_calendar_summary() -> Result<()> {
+    let tz = chrono_tz::America::New_York;
+    app()
+        .db
+        .run(move |c| {
+            c.execute_batch(
+                "INSERT INTO tasks(title,category,due,decay,completed) VALUES
+            ('A','Work',unixepoch()-1800,0.5,0),('B','Work',unixepoch()-1801,0.5,1),
+            ('C','Work',unixepoch()-3600,0,0),('D','Home',NULL,2,0);
+            INSERT INTO rules(title,category,due,decay,frequency,every,lead) VALUES
+            ('E','Work',unixepoch()-7200,12,'daily',1,0);",
+            )?;
+            tasks::generate(c, db::now(), tz)?;
+            assert_eq!(tasks::list(c, false)?.as_array().unwrap().len(), 3);
+            tasks::edit(
+                c,
+                true,
+                "edit",
+                tasks::Edit {
+                    ids: vec![1],
+                    decay: Some(1.),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(tasks::list(c, false)?.as_array().unwrap().len(), 2);
+            assert_eq!(
+                c.query_row("SELECT completed FROM tasks WHERE title='B'", [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+            let day = "2024-03-10".parse()?;
+            let [from, until] = db::date_bounds(day, day, tz)?;
+            assert_eq!(until - from, 23 * 3600);
+            c.execute(
+                "INSERT INTO tasks(title,category,due,completed) VALUES
+            ('Before','Home',?1-1,0),('One','Work',?1,1),('Two','work',?1+1,0),
+            ('Three','Home',?2-1,1),('After','Home',?2,1)",
+                [from, until],
+            )?;
+            let report = tasks::summary(c, day, day, tz)?;
+            assert_eq!(report["all"], json!({"completed":2,"total":3}));
+            assert_eq!(report["categories"][1]["total"], 2);
+            assert!(tasks::summary(c, day.succ_opt().unwrap(), day, tz).is_err());
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn override_only_todays_occurrences() -> Result<()> {
+    let state = app();
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("test".into(), (db::now() + 300, web::Role::User));
+    let day = db::day(UTC);
+    let [start, end] = db::date_bounds(day, day, UTC)?;
+    state
+        .db
+        .run(move |c| {
+            c.execute(
+                "INSERT INTO tasks(title,category,due,completed) VALUES
+            ('Current','Home',?1,0),('Done','Home',?1,1),('Tomorrow','Home',?2,0)",
+                [start, end],
+            )?;
+            c.execute(
+                "INSERT INTO rules(title,category,due,decay,frequency,every,lead)
+            VALUES('Later','Home',?,2,'daily',1,0)",
+                [end - 1],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let router = web::router(state.clone());
+    let cookie = "lifeos=test";
+    let items = request(&router, "state?overrides=true", cookie, Value::Null)
+        .await
+        .2;
+    let items = items["overrides"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let mut input = json!({"day":day,"keys":["task:1","task:3"],"skip":true});
+    assert_eq!(
+        request(&router, "tasks/override", cookie, input.clone())
+            .await
+            .0,
+        400
+    );
+    input["keys"] = json!(["task:1", items[1]["key"]]);
+    assert_eq!(
+        request(&router, "tasks/override", cookie, input.clone())
+            .await
+            .0,
+        200
+    );
+    state
+        .db
+        .run(move |c| {
+            tasks::generate(c, end - 1, UTC)?;
+            tasks::generate(c, end + 86400, UTC)?;
+            assert_eq!(
+                tasks::summary(c, day, day, UTC)?["all"],
+                json!({"total":1,"completed":1})
+            );
+            let tomorrow = day.succ_opt().unwrap();
+            assert_eq!(
+                tasks::summary(c, tomorrow, tomorrow, UTC)?["all"]["total"],
+                2
+            );
+            assert_eq!(
+                c.query_row(
+                    "SELECT count(*) FROM checklist WHERE title='Later'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await?;
+    input["skip"] = json!(false);
+    assert_eq!(
+        request(&router, "tasks/override", cookie, input).await.0,
+        200
+    );
+    assert_eq!(
+        request(&router, "state?task_summary=true", cookie, Value::Null)
+            .await
+            .2["task_summary"]["all"]["total"],
+        3
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn checklist_and_rules() {
     let state = app();
     state
         .sessions
         .lock()
         .unwrap()
-        .insert("test".to_string(), db::now() + 300);
+        .insert("test".to_string(), (db::now() + 300, web::Role::Admin));
     let router = web::router(state);
     let send = |p: &'static str, b| request(&router, p, "lifeos=test", b);
     let r = send(

@@ -14,6 +14,14 @@ impl Db {
     pub fn open(path: &str, tz: Tz) -> Result<Self> {
         let c = Connection::open(path)?;
         c.execute_batch(include_str!("schema.sql"))?;
+        if !c.column_exists(None, "reminders", "frequency")? {
+            c.execute_batch(
+                "BEGIN;
+                ALTER TABLE reminders ADD COLUMN frequency TEXT;
+                ALTER TABLE reminders ADD COLUMN every INTEGER NOT NULL DEFAULT 1;
+                COMMIT;",
+            )?;
+        }
         Ok(Self(Arc::new(Mutex::new(c)), tz))
     }
     pub async fn run<T: Send + 'static>(
@@ -73,15 +81,20 @@ pub fn timestamp(s: &str) -> Result<i64> {
 pub fn day(tz: Tz) -> NaiveDate {
     Utc::now().with_timezone(&tz).date_naive()
 }
-pub fn summary(c: &Connection, date: NaiveDate, tz: Tz) -> Result<Value> {
+pub fn date_bounds(start: NaiveDate, end: NaiveDate, tz: Tz) -> Result<[i64; 2]> {
     let midnight = |d: NaiveDate| {
         tz.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
             .earliest()
             .context("Invalid day")
             .map(|t| t.timestamp())
     };
-    let from = midnight(date)?;
-    let to = midnight(date.succ_opt().context("Invalid date")?)?;
+    Ok([
+        midnight(start)?,
+        midnight(end.succ_opt().context("Invalid date")?)?,
+    ])
+}
+pub fn summary(c: &Connection, date: NaiveDate, tz: Tz) -> Result<Value> {
+    let [from, to] = date_bounds(date, date, tz)?;
     Ok(c.query_row("SELECT json_object('steps',coalesce(sum(value) FILTER(WHERE metric='step_count'),0),
         'sleep',round(coalesce(sum(value) FILTER(WHERE metric IN ('sleep_hours','sleep_interval')),0),2),
         'pulse',round(avg(value) FILTER(WHERE metric IN ('heart_rate','resting_heart_rate')),1),
@@ -114,8 +127,10 @@ pub fn snapshot(c: &Connection, tz: Tz, managed: bool) -> Result<Value> {
         "finance":finance(c,NaiveDate::MIN)?,
         "moods":rows(c,"SELECT json_object('id',id,'title',title,'note',note,'at',at) FROM log WHERE domain='Mood' ORDER BY at DESC,id DESC LIMIT 100",[])?,
         "timeline":timeline(c,now(),100*365*86400,250)?,
-        "reminders":rows(c,"SELECT json_object('id',id,'message',message,'due',due,'sent',sent) FROM reminders ORDER BY sent,due LIMIT 200",[])?,
-        "today":today,"zone":tz.name()
+        "reminders":rows(c,"SELECT json_object('id',id,'message',message,'due',due,'sent',sent,
+            'frequency',frequency,'every',every) FROM reminders
+            ORDER BY (frequency IS NULL AND sent!=0),due LIMIT 200",[])?,
+        "today":today,"zone":tz.name(),"server_ms":Utc::now().timestamp_millis()
     });
     Ok(data)
 }
@@ -167,9 +182,22 @@ pub fn record(c: &Connection, domain: &str, p: &Value, tz: Tz) -> Result<Value> 
         "reminders" => {
             let message = text(s("message"), 1500)?;
             let due = p["due"].as_i64().unwrap_or_else(now);
+            ensure!((0..=32503680000).contains(&due), "Invalid reminder date");
+            let frequency = p["frequency"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != "once");
+            let every = if p["every"].is_null() {
+                1
+            } else {
+                p["every"].as_u64().context("Invalid interval")?
+            };
+            ensure!((1..=365).contains(&every), "Interval must be 1 to 365");
+            if let Some(f) = frequency {
+                tasks::advance(due, f, every as u32, tz)?;
+            }
             c.execute(
-                "INSERT INTO reminders(message,due) VALUES(?,?)",
-                params![message, due],
+                "INSERT INTO reminders(message,due,frequency,every) VALUES(?,?,?,?)",
+                params![message, due, frequency, every],
             )?;
             let id = c.last_insert_rowid();
             log(c, "Reminders", &message, "Scheduled", None)?;
@@ -177,7 +205,7 @@ pub fn record(c: &Connection, domain: &str, p: &Value, tz: Tz) -> Result<Value> 
         }
         "cancel" => {
             c.execute(
-                "DELETE FROM reminders WHERE id=? AND sent=0",
+                "DELETE FROM reminders WHERE id=? AND (sent=0 OR frequency IS NOT NULL)",
                 [p["id"].as_i64().context("Invalid reminder")?],
             )?;
         }

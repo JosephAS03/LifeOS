@@ -148,6 +148,25 @@
         "description": "ISO timestamp with offset",
         "required": false,
         "type": 3
+      },
+      {
+        "name": "frequency",
+        "description": "Repeat this reminder",
+        "type": 3,
+        "choices": [
+          {"name": "Hourly", "value": "hourly"},
+          {"name": "Daily", "value": "daily"},
+          {"name": "Weekly", "value": "weekly"},
+          {"name": "Monthly", "value": "monthly"},
+          {"name": "Yearly", "value": "yearly"}
+        ]
+      },
+      {
+        "name": "every",
+        "description": "Repeat interval (default: 1)",
+        "type": 4,
+        "min_value": 1,
+        "max_value": 365
       }
     ]
   }

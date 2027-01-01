@@ -14,7 +14,7 @@ use axum::{
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
@@ -35,7 +35,7 @@ pub struct App {
     pub setup_code: Option<String>,
     pub preview: bool,
     pub auth_lock: Arc<tokio::sync::Mutex<()>>,
-    pub sessions: Arc<Mutex<HashMap<String, i64>>>,
+    pub sessions: Arc<Mutex<HashMap<String, (i64, Role)>>>,
     pub secure: bool,
     pub http: reqwest::Client,
 }
@@ -69,23 +69,84 @@ fn session(h: &HeaderMap) -> &str {
         .and_then(|s| s.split(';').find_map(|v| v.trim().strip_prefix("lifeos=")))
         .unwrap_or("")
 }
-async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Admin,
+    User,
+}
+async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let h = req.headers();
     if h.get("x-lifeos").and_then(|x| x.to_str().ok()) != Some("console") {
         return StatusCode::FORBIDDEN.into_response();
     }
     if req.uri().path() != "/api/login" {
-        let valid = app
+        let role = app
             .sessions
             .lock()
             .unwrap()
             .get(session(h))
-            .is_some_and(|expiry| *expiry > db::now());
-        if !valid {
+            .filter(|(expiry, _)| *expiry > db::now())
+            .map(|(_, role)| *role);
+        let Some(role) = role else {
             return denied().into_response();
+        };
+        if role == Role::User
+            && !matches!(
+                req.uri().path(),
+                "/api/state"
+                    | "/api/logout"
+                    | "/api/tasks/create"
+                    | "/api/tasks/complete"
+                    | "/api/tasks/reopen"
+                    | "/api/tasks/override"
+                    | "/api/reminders"
+                    | "/api/cancel"
+                    | "/api/health"
+                    | "/api/mood"
+                    | "/api/finance"
+                    | "/api/finance/sync"
+            )
+        {
+            return Failure(
+                StatusCode::FORBIDDEN,
+                "Administrator access required.".into(),
+            )
+            .into_response();
         }
+        req.extensions_mut().insert(role);
     }
     next.run(req).await
+}
+async fn hash_password(new: &str) -> Result<String, Failure> {
+    if new.trim().chars().count() < 12 || new.len() > 512 {
+        return Err(Failure(
+            StatusCode::BAD_REQUEST,
+            "Choose a password of at least 12 characters.".into(),
+        ));
+    }
+    let new = new.to_owned();
+    let salt = SaltString::encode_b64(&rand::random::<[u8; 16]>()).unwrap();
+    Ok(tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(new.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .ok()
+    })
+    .await
+    .context("Setup unavailable")?
+    .context("Could not secure password")?)
+}
+async fn set_user(State(app): State<App>, Json(input): Json<Value>) -> Api {
+    let _guard = app.auth_lock.lock().await;
+    let hash = hash_password(input["password"].as_str().unwrap_or_default()).await?;
+    app.db
+        .run(move |c| delivery::set(c, "user_hash", &hash))
+        .await?;
+    app.sessions
+        .lock()
+        .unwrap()
+        .retain(|_, (_, role)| *role == Role::Admin);
+    Ok(Json(json!({"ok":true})))
 }
 async fn login(
     State(app): State<App>,
@@ -97,7 +158,21 @@ async fn login(
             "Please try again shortly.".into(),
         )
     })?;
-    let hash = app.db.run(password_hash).await?;
+    let role = if data["username"] == "user" {
+        Role::User
+    } else {
+        Role::Admin
+    };
+    let hash = app
+        .db
+        .run(move |c| {
+            if role == Role::Admin {
+                password_hash(c)
+            } else {
+                user_hash(c)
+            }
+        })
+        .await?;
     let first = hash.is_none();
     let password = data["password"].as_str().unwrap_or_default().to_owned();
     let valid = tokio::task::spawn_blocking(move || match hash {
@@ -106,11 +181,11 @@ async fn login(
                 .verify_password(password.as_bytes(), &h)
                 .is_ok()
         }),
-        None => password == "password",
+        None => role == Role::Admin && password == "password",
     })
     .await
     .context("Sign in unavailable")?;
-    if data["username"] != "admin" || !valid {
+    if !matches!(data["username"].as_str(), Some("admin" | "user")) || !valid {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         return Err(Failure(
             StatusCode::UNAUTHORIZED,
@@ -135,23 +210,7 @@ async fn login(
                 "Check the setup code in your server console.".into(),
             ));
         }
-        if new.trim().chars().count() < 12 || new.len() > 512 {
-            return Err(Failure(
-                StatusCode::BAD_REQUEST,
-                "Choose a password of at least 12 characters.".into(),
-            ));
-        }
-        let new = new.to_owned();
-        let salt = SaltString::encode_b64(&rand::random::<[u8; 16]>()).unwrap();
-        let hash = tokio::task::spawn_blocking(move || {
-            Argon2::default()
-                .hash_password(new.as_bytes(), &salt)
-                .map(|h| h.to_string())
-                .ok()
-        })
-        .await
-        .context("Setup unavailable")?
-        .context("Could not secure password")?;
+        let hash = hash_password(new).await?;
         app.db
             .run(move |c| {
                 c.execute("INSERT INTO settings VALUES ('admin_hash',?)", [hash])?;
@@ -164,14 +223,23 @@ async fn login(
         .await?;
     let token = hex::encode(rand::random::<[u8; 32]>());
     let mut sessions = app.sessions.lock().unwrap();
-    sessions.retain(|_, expiry| *expiry > db::now());
-    sessions.insert(token.clone(), db::now() + 43200);
+    sessions.retain(|_, (expiry, _)| *expiry > db::now());
+    sessions.insert(token.clone(), (db::now() + 43200, role));
     let secure = if app.secure { "; Secure" } else { "" };
     let cookie =
         format!("lifeos={token}; Path=/; Max-Age=43200; HttpOnly; SameSite=Strict{secure}");
     let mut headers = HeaderMap::new();
     headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
     Ok((headers, Json(json!({"ok":true}))))
+}
+fn user_hash(c: &rusqlite::Connection) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(c.query_row(
+        "SELECT value FROM settings WHERE key='user_hash'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()?)
 }
 pub fn password_hash(c: &rusqlite::Connection) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
@@ -195,22 +263,68 @@ async fn logout(State(app): State<App>, h: HeaderMap) -> impl IntoResponse {
 #[derive(Deserialize)]
 struct View {
     manage: Option<bool>,
+    task_summary: Option<bool>,
+    from: Option<chrono::NaiveDate>,
+    to: Option<chrono::NaiveDate>,
+    balances: Option<bool>,
+    overrides: Option<bool>,
 }
-async fn state(State(app): State<App>, Query(view): Query<View>) -> Api {
+async fn state(
+    State(app): State<App>,
+    Extension(role): Extension<Role>,
+    Query(view): Query<View>,
+) -> Api {
     let tz = app.db.1;
+    let admin = role == Role::Admin;
+    if !admin && view.manage == Some(true) {
+        return Err(Failure(
+            StatusCode::FORBIDDEN,
+            "Administrator access required.".into(),
+        ));
+    }
     let mut data = app
         .db
-        .run(move |c| db::snapshot(c, tz, view.manage.unwrap_or(false)))
+        .run(move |c| {
+            let mut data = db::snapshot(c, tz, view.manage.unwrap_or(false))?;
+            data["role"] = json!(if admin { "admin" } else { "user" });
+            if admin {
+                data["user_configured"] = json!(user_hash(c)?.is_some());
+            } else {
+                data["rules"] = json!([]);
+            }
+            if view.task_summary.unwrap_or(false) {
+                let today = db::day(tz);
+                data["task_summary"] =
+                    tasks::summary(c, view.from.unwrap_or(today), view.to.unwrap_or(today), tz)?;
+            }
+            if view.balances.unwrap_or(false) {
+                data["balances"] = crate::simplefin::balances(c)?;
+            }
+            if view.overrides.unwrap_or(false) {
+                data["overrides"] = tasks::overrides(c, db::day(tz), tz)?;
+            }
+            Ok(data)
+        })
         .await?;
-    data["github"] = json!(app.updates.status().await);
-    data["discord"] = json!(app.bot.status.read().await.as_str());
-    data["voice_monkey"] = json!(app.voice.is_some());
+    if admin {
+        data["github"] = json!(app.updates.status().await);
+        data["discord"] = json!(app.bot.status.read().await.as_str());
+        data["voice_monkey"] = json!(app.voice.is_some());
+    }
     data["preview"] = json!(app.preview);
     data["simplefin"] = json!(app.simplefin.is_some());
     if let Some(fin) = &app.simplefin {
         data["finance_sync"] = fin.status().await;
     }
     Ok(Json(data))
+}
+async fn override_today(State(app): State<App>, Json(input): Json<tasks::Override>) -> Api {
+    let tz = app.db.1;
+    Ok(Json(
+        app.db
+            .run(move |c| tasks::set_override(c, tz, input))
+            .await?,
+    ))
 }
 async fn test_integration(State(app): State<App>, Path(service): Path<String>) -> Api {
     if app.preview {
@@ -288,6 +402,7 @@ async fn install(State(app): State<App>, Json(input): Json<InstallRequest>) -> A
 }
 async fn edit(
     State(app): State<App>,
+    Extension(role): Extension<Role>,
     Path((kind, action)): Path<(String, String)>,
     Json(input): Json<tasks::Edit>,
 ) -> Api {
@@ -298,6 +413,21 @@ async fn edit(
     let result = app
         .db
         .run(move |c| {
+            if role == Role::User {
+                anyhow::ensure!(input.titles.len() <= 1, "Add one task at a time");
+                if action != "create" {
+                    for id in &input.ids {
+                        anyhow::ensure!(
+                            c.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM checklist WHERE id=?)",
+                                [id],
+                                |r| r.get::<_, bool>(0)
+                            )?,
+                            "Task is no longer visible"
+                        );
+                    }
+                }
+            }
             let r = tasks::edit(c, kind == "rules", &action, input)?;
             if kind == "rules" {
                 tasks::generate(c, db::now(), tz)?;
@@ -367,8 +497,10 @@ async fn bridge(State(app): State<App>, h: HeaderMap, body: Bytes) -> Api {
 pub fn router(app: App) -> Router {
     let api = Router::new()
         .route("/api/login", post(login))
+        .route("/api/admin/user", post(set_user))
         .route("/api/logout", post(logout))
         .route("/api/state", get(state))
+        .route("/api/tasks/override", post(override_today))
         .route("/api/updates/check", post(update))
         .route("/api/updates/install", post(install))
         .route("/api/integrations/{service}/test", post(test_integration))

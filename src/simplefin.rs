@@ -7,10 +7,11 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::DateTime;
 use reqwest::{Client, StatusCode, Url};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
-use rusqlite::OptionalExtension;
+use rusqlite::{params, Connection, OptionalExtension};
+use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::{Mutex, RwLock};
 
 #[derive(Clone)]
@@ -20,6 +21,85 @@ pub struct SimpleFin {
     status: Arc<RwLock<Value>>,
     #[cfg(test)]
     mock_origin: Option<String>,
+}
+
+fn money(value: &Value) -> Option<String> {
+    let raw = match value {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    raw.parse::<Decimal>().ok().map(|n| n.to_string())
+}
+
+fn save_balances(c: &Connection, accounts: &[Value], partial: bool) -> Result<usize> {
+    // /accounts is a snapshot, not a transaction delta. Keep the last snapshot on a failed sync.
+    if !partial {
+        c.execute("DELETE FROM balances", [])?;
+    }
+    let mut skipped = 0;
+    for a in accounts {
+        let (Some(id), Some(amount), Some(currency)) = (
+            a["id"].as_str().filter(|s| !s.is_empty()),
+            money(&a["balance"]),
+            a["currency"].as_str().filter(|s| !s.is_empty()),
+        ) else {
+            skipped += 1;
+            continue;
+        };
+        let name = a["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Account");
+        let institution = a["org"]["name"]
+            .as_str()
+            .or_else(|| a["conn_name"].as_str())
+            .unwrap_or("");
+        let connection = a["conn_id"]
+            .as_str()
+            .or_else(|| a["org"]["id"].as_str())
+            .unwrap_or("");
+        c.execute("INSERT OR REPLACE INTO balances(connection,account,name,institution,currency,balance,available,at)
+            VALUES(?,?,?,?,?,?,?,?)",params![connection,id,name,institution,currency,amount,
+            money(&a["available-balance"]),a["balance-date"].as_i64()])?;
+    }
+    Ok(skipped)
+}
+
+pub fn balances(c: &Connection) -> Result<Value> {
+    let accounts = db::rows(
+        c,
+        "SELECT json_object('name',name,'institution',institution,
+        'currency',currency,'balance',balance,'available',available,'at',at)
+        FROM balances ORDER BY currency,institution COLLATE NOCASE,name COLLATE NOCASE",
+        [],
+    )?;
+    let mut totals = BTreeMap::<&str, Decimal>::new();
+    for account in accounts.as_array().context("Invalid account list")? {
+        let currency = account["currency"].as_str().context("Missing currency")?;
+        let amount = account["balance"]
+            .as_str()
+            .context("Missing balance")?
+            .parse::<Decimal>()
+            .ok()
+            .context("Invalid balance")?;
+        let total = totals.entry(currency).or_default();
+        *total = total
+            .checked_add(amount)
+            .context("Balance total is too large")?;
+    }
+    let totals = totals
+        .into_iter()
+        .map(|(currency, total)| json!({"currency":currency,"balance":total.to_string()}))
+        .collect::<Vec<_>>();
+    let manual = db::rows(
+        c,
+        "SELECT json_object('name',coalesce(nullif(account,''),'Unassigned'),
+        'balance',round(sum(amount),2)) FROM finance WHERE source_id IS NULL
+        GROUP BY account ORDER BY account COLLATE NOCASE",
+        [],
+    )?;
+    Ok(json!({"accounts":accounts,"totals":totals,"manual":manual}))
 }
 
 impl SimpleFin {
@@ -224,6 +304,9 @@ impl SimpleFin {
             let mut posted=0;
             let mut skipped=0;
             let accounts=body["accounts"].as_array().context("SimpleFIN returned no account list. Check SimpleFIN Bridge.")?;
+            let errors=body["errlist"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let partial=!errors.is_empty() || body["errors"].as_array().is_some_and(|v|!v.is_empty());
+            let missing=save_balances(c,accounts,partial)?;
             for a in accounts{
                 for t in a["transactions"].as_array().into_iter().flatten(){
                     if t["pending"]==true {continue}
@@ -241,11 +324,12 @@ impl SimpleFin {
                 }
             }
             let mut info=json!({"inserted":inserted,"posted":posted,"accounts":accounts.len()});
-            let errors=body["errlist"].as_array().map(Vec::as_slice).unwrap_or_default();
             if errors.iter().any(|e|matches!(e["code"].as_str(),Some("con.auth"|"gen.auth"))){
                 info["warning"]=json!("A bank needs to be reconnected in SimpleFIN Bridge.");
-            }else if !errors.is_empty() || body["errors"].as_array().is_some_and(|v|!v.is_empty()){
+            }else if partial{
                 info["warning"]=json!("Some accounts may be incomplete. Check SimpleFIN Bridge for details.");
+            }else if missing>0{
+                info["warning"]=json!(format!("Balance unavailable for {missing} account(s)."));
             }else if skipped>0{
                 info["warning"]=json!(format!("{skipped} incomplete transactions skipped."));
             }else if accounts.is_empty(){
@@ -297,6 +381,28 @@ mod tests {
         assert!(service
             .access("https://bridge.simplefin.org/simplefin", true)
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn totals_use_snapshot_not_transactions() -> Result<()> {
+        Db::open(":memory:",chrono_tz::UTC)?.run(|c|{
+            let accounts=json!([
+                {"id":"1","conn_id":"bank","name":"Checking","currency":"USD","balance":"125.53","available-balance":"80","balance-date":1234},
+                {"id":"1","conn_id":"card","name":"Checking","currency":"USD","balance":"-5.33"},
+                {"id":"2","name":"Savings","balance":5,"currency":"EUR"}
+            ]);
+            for _ in 0..2 { save_balances(c,accounts.as_array().unwrap(),false)?; }
+            save_balances(c,&[],true)?;
+            let report=balances(c)?;
+            assert_eq!(report["accounts"].as_array().unwrap().len(),3);
+            assert_eq!(report["totals"],json!([{"currency":"EUR","balance":"5"},{"currency":"USD","balance":"120.20"}]));
+            assert!(!report.to_string().contains("conn_id"));
+            save_balances(c,&accounts.as_array().unwrap()[..1],false)?;
+            let report=balances(c)?;
+            assert_eq!(report["accounts"][0]["available"],"80");
+            assert_eq!(report["totals"][0]["balance"],"125.53");
+            Ok(())
+        }).await
     }
 
     #[tokio::test]

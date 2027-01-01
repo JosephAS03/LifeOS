@@ -372,7 +372,7 @@ pub(crate) fn command(c: &Connection, tz: Tz, data: &Value) -> Result<String> {
             let r = db::record(
                 c,
                 "reminders",
-                &json!({"message":s("message"),"due":due}),
+                &json!({"message":s("message"),"due":due,"frequency":options.get("frequency"),"every":options.get("every")}),
                 tz,
             )?;
             Ok(format!("Scheduled message #{}.", r["id"]))

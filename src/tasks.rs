@@ -1,6 +1,6 @@
 use crate::db::{log, rows, text};
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, Days, Duration, Months, Utc};
+use chrono::{DateTime, Days, Duration, Months, NaiveDate, Utc};
 use chrono_tz::Tz;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -21,16 +21,127 @@ pub struct Edit {
 }
 
 pub fn list(c: &Connection, managed: bool) -> Result<Value> {
-    let table = if managed { "tasks" } else { "checklist" };
+    let table = if managed { "task_windows" } else { "checklist" };
     rows(
         c,
         &format!(
             "SELECT json_object('id',id,'title',title,'category',category,'due',due,
-        'decay',decay,'completed',completed,'visible',id IN (SELECT id FROM checklist))
+        'decay',decay,'expires',expires,'completed',completed,
+        'skipped',skipped,'visible',hidden=0 AND skipped=0 AND (expires IS NULL OR expires>unixepoch()))
         FROM {table} ORDER BY due IS NULL,due,id"
         ),
         [],
     )
+}
+
+pub fn summary(c: &Connection, from: NaiveDate, to: NaiveDate, tz: Tz) -> Result<Value> {
+    ensure!(from <= to, "Start date must not be after end date");
+    let bounds = crate::db::date_bounds(from, to, tz)?;
+    let categories = rows(c,
+        "SELECT json_object('category',category,'total',count(*),'completed',sum(completed))
+         FROM task_windows WHERE skipped=0 AND due>=?1 AND due<?2 GROUP BY category ORDER BY category",
+        bounds)?;
+    let all = c.query_row(
+        "SELECT json_object('total',count(*),'completed',coalesce(sum(completed),0))
+         FROM task_windows WHERE skipped=0 AND due>=?1 AND due<?2",
+        bounds,
+        |r| r.get::<_, Value>(0),
+    )?;
+    Ok(json!({"from":from,"to":to,"all":all,"categories":categories}))
+}
+
+// Project later occurrences without generating them early or advancing the real schedule.
+pub fn overrides(c: &Connection, day: NaiveDate, tz: Tz) -> Result<Value> {
+    let [from, until] = crate::db::date_bounds(day, day, tz)?;
+    let mut result = rows(
+        c,
+        "SELECT json_object('key',coalesce(occurrence,'task:'||id),
+        'title',title,'category',category,'due',due,'skipped',skipped)
+        FROM task_windows WHERE completed=0 AND due>=? AND due<? ORDER BY due,id",
+        [from, until],
+    )?;
+    let items = result.as_array_mut().unwrap();
+    let mut rules = c.prepare(
+        "SELECT id,title,category,due,frequency,every,ends FROM rules
+        WHERE active=1 AND due<? AND (ends IS NULL OR ends>=?)",
+    )?;
+    let mut cursor = rules.query([until, from])?;
+    let mut lookup = c.prepare(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE occurrence=?1),
+        EXISTS(SELECT 1 FROM task_overrides WHERE occurrence_key=?1 AND due=?2)",
+    )?;
+    while let Some(r) = cursor.next()? {
+        let id = r.get::<_, i64>(0)?;
+        let title = r.get::<_, String>(1)?;
+        let category = r.get::<_, String>(2)?;
+        let mut due = r.get::<_, i64>(3)?;
+        let frequency = r.get::<_, String>(4)?;
+        let every = r.get::<_, u32>(5)?;
+        let ends = r.get::<_, Option<i64>>(6)?;
+        ensure!((1..=365).contains(&every), "Invalid schedule interval");
+        if frequency == "hourly" && due < from {
+            let step = i64::from(every) * 3600;
+            due += ((from - due - 1) / step + 1) * step;
+        }
+        while due < until && ends.is_none_or(|end| due <= end) {
+            if due >= from {
+                let key = format!("{id}:{due}");
+                let (exists, skipped) = lookup.query_row(params![key, due], |r| {
+                    Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                if !exists {
+                    items.push(json!({"key":key,"title":title,"category":category,"due":due,"skipped":skipped}));
+                }
+            }
+            due = advance(due, &frequency, every, tz)?;
+        }
+    }
+    items.sort_by_key(|t| t["due"].as_i64());
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+pub struct Override {
+    pub day: NaiveDate,
+    pub keys: std::collections::HashSet<String>,
+    pub skip: bool,
+}
+
+pub fn set_override(c: &Connection, tz: Tz, input: Override) -> Result<Value> {
+    ensure!(
+        input.day == crate::db::day(tz),
+        "The day has changed. Refresh and try again."
+    );
+    ensure!(
+        !input.keys.is_empty() && input.keys.len() <= 10000,
+        "Select today's tasks"
+    );
+    let current = overrides(c, input.day, tz)?;
+    let mut count = 0;
+    for item in current.as_array().unwrap() {
+        let key = item["key"].as_str().unwrap();
+        if !input.keys.contains(key) {
+            continue;
+        }
+        let due = item["due"].as_i64().unwrap();
+        if input.skip {
+            c.execute(
+                "INSERT OR REPLACE INTO task_overrides(occurrence_key,due) VALUES(?,?)",
+                params![key, due],
+            )?;
+        } else {
+            c.execute(
+                "DELETE FROM task_overrides WHERE occurrence_key=? AND due=?",
+                params![key, due],
+            )?;
+        }
+        count += 1;
+    }
+    ensure!(
+        count == input.keys.len(),
+        "Some tasks changed. Refresh and try again."
+    );
+    Ok(json!({"count":count}))
 }
 
 pub fn rules(c: &Connection) -> Result<Value> {
@@ -121,21 +232,44 @@ pub fn edit(c: &Connection, recurring: bool, action: &str, mut e: Edit) -> Resul
             )
             .optional()?
             .context("Item not found")?;
-        let changed=match (recurring,action) {
-            (_,"delete")=>c.execute(&format!("DELETE FROM {table} WHERE id=?"),[id])?,
-            (true,"pause"|"resume")=>c.execute("UPDATE rules SET active=? WHERE id=?",params![action=="resume",id])?,
-            (true,"edit")=>c.execute("UPDATE rules SET title=coalesce(?,title),category=coalesce(?,category),due=coalesce(?,due),decay=coalesce(?,decay),
+        let changed = match (recurring, action) {
+            (_, "delete") => c.execute(&format!("DELETE FROM {table} WHERE id=?"), [id])?,
+            (true, "pause" | "resume") => c.execute(
+                "UPDATE rules SET active=? WHERE id=?",
+                params![action == "resume", id],
+            )?,
+            (true, "edit") => {
+                // Apply a changed window to live occurrences still using the previous default.
+                // Do not revive history, change a manual override, or reset due notifications.
+                if let Some(hours) = e.decay {
+                    c.execute(
+                        "UPDATE tasks SET decay=?1,notified=notified & 3
+                         WHERE occurrence GLOB ?2 AND decay<>?1
+                         AND decay=(SELECT decay FROM rules WHERE id=?3)
+                         AND id IN (SELECT id FROM checklist)",
+                        params![hours, format!("{id}:*"), id],
+                    )?;
+                }
+                c.execute("UPDATE rules SET title=coalesce(?,title),category=coalesce(?,category),due=coalesce(?,due),decay=coalesce(?,decay),
                 frequency=coalesce(?,frequency),every=coalesce(?,every),lead=coalesce(?,lead) WHERE id=?",
-                params![title,e.category,e.due,e.decay,e.frequency,e.every,e.lead,id])?,
-            (false,"complete"|"reopen")=>c.execute("UPDATE tasks SET completed=? WHERE id=? AND completed<>?",
-                params![action=="complete",id,action=="complete"])?,
-            (false,"edit")=>c.execute("UPDATE tasks SET title=coalesce(?,title),category=coalesce(?,category),
+                params![title,e.category,e.due,e.decay,e.frequency,e.every,e.lead,id])?
+            }
+            (false, "complete" | "reopen") => c.execute(
+                "UPDATE tasks SET completed=? WHERE id=? AND completed<>?",
+                params![action == "complete", id, action == "complete"],
+            )?,
+            (false, "edit") => c.execute(
+                "UPDATE tasks SET title=coalesce(?,title),category=coalesce(?,category),
                 due=CASE WHEN ? THEN NULL ELSE coalesce(?,due) END,decay=coalesce(?,decay),
-                notified=CASE WHEN ? IS NOT NULL THEN 0 ELSE notified END WHERE id=?",
-                params![title,e.category,e.clear_due,e.due,e.decay,e.due,id])?,
-            (false,"snooze")=>c.execute("UPDATE tasks SET due=?,hidden=0,notified=0 WHERE id=? AND completed=0",
-                params![e.due.context("Missing snooze time")?,id])?,
-            _=>bail!("Invalid action"),
+                notified=CASE WHEN ?3 OR coalesce(?4,due) IS NOT due THEN 0
+                    WHEN coalesce(?5,decay)<>decay THEN notified & 3 ELSE notified END WHERE id=?6",
+                params![title, e.category, e.clear_due, e.due, e.decay, id],
+            )?,
+            (false, "snooze") => c.execute(
+                "UPDATE tasks SET due=?,hidden=0,notified=0 WHERE id=? AND completed=0",
+                params![e.due.context("Missing snooze time")?, id],
+            )?,
+            _ => bail!("Invalid action"),
         };
         if changed > 0 {
             log(
@@ -152,7 +286,7 @@ pub fn edit(c: &Connection, recurring: bool, action: &str, mut e: Edit) -> Resul
     Ok(json!({"ok":true}))
 }
 
-fn advance(due: i64, frequency: &str, n: u32, tz: Tz) -> Result<i64> {
+pub fn advance(due: i64, frequency: &str, n: u32, tz: Tz) -> Result<i64> {
     let t = DateTime::<Utc>::from_timestamp(due, 0)
         .context("Invalid timestamp")?
         .with_timezone(&tz);
