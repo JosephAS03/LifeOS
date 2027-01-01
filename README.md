@@ -1,6 +1,6 @@
 # LifeOS
 
-A Rust web console with two roles sharing one workspace. One process runs the dashboard, live task checklist, recurring jobs, reminders, health, mood, finance, timeline, GitHub release checks and Discord gateway. SQLite and the web assets are bundled. The old plugin, Node bot and implementation book are historical references only. Do not start the old bot alongside this one.
+A Rust web console with two roles sharing one workspace. One process runs the dashboard, shared calendar, live task checklist, recurring jobs, reminders, health, mood, finance, timeline, GitHub release checks and Discord gateway. SQLite and the web assets are bundled. The old plugin, Node bot and implementation book are historical references only. Do not start the old bot alongside this one.
 
 ## Wispbyte
 
@@ -20,11 +20,35 @@ Use stable Rust with a native C compiler (bundled SQLite). Run `cargo test --loc
 
 ## Daily use
 
-- As `admin`, open **System > User account > Generate setup code**. Sign out, sign in with `User` / `user`, then enter that code, name, username and a new password together. The code expires in 15 minutes. These initial credentials only open setup; use the new username and password thereafter. Admin can reset the user password, which signs out all user sessions. Both accounts share Today, Tasks, Override, Reminders, Health, Mood, Finance and Timeline. Only admin can manage task history and recurring task rules, reset passwords, test integrations and install releases.
+- As `admin`, open **System > User account > Generate setup code**. Sign out, sign in with `User` / `user`, then enter that code, name, username and a new password together. The code expires in 15 minutes. These initial credentials only open setup; use the new username and password thereafter. Both accounts share Today, Tasks, Calendar, Reminders, Health, Mood, Finance and Timeline.
+- Only admin can manage task history and recurring task rules, use Override, reset passwords, configure connections, test integrations and install releases. **System > User account > Sign user out** ends all user sessions without changing the password. Resetting the password also ends those sessions.
+- **Task manager** and **Recurring tasks** support filters by title, category and status. Select all applies to the current matches. Reset the filters before clearing all schedules.
 - **Tasks > Checklist** shows visible tasks. Completed tasks expire on the same schedule as unfinished tasks. **Task manager** shows completion, visibility and expiry separately. Undated tasks and zero decay never expire. Changing a schedule's decay also updates live occurrences still using its old window.
 - **Tasks > Summary** uses inclusive due dates in the LifeOS time zone. It counts dated task records, including expired tasks, but not undated tasks, future occurrences not yet generated or tasks removed through Override.
-- **Override** removes today's incomplete tasks individually, by category or all at once. This includes recurring tasks due later today. They won't count against completion or trigger alerts, and tomorrow's schedule stays intact. Use **Override > Removed** to restore an item today.
+- **Administration > Override** removes today's incomplete tasks individually, by category or all at once. This includes recurring tasks due later today. They won't count against completion or trigger alerts, and tomorrow's schedule stays intact. Use **Override > Removed** to restore an item today.
 - **Reminders > Schedule message** can repeat hourly, daily, weekly, monthly or yearly. Choose the interval (e.g., weekly with interval 2 for every other week). Cancel a series from its row. Discord's `/message-me` also accepts `frequency` and `every`.
+
+## Calendar
+
+Both roles can add, edit and delete local events. Select a day for the agenda. Times use `LIFE_OS_TIMEZONE`; all-day end dates are inclusive. The calendar also shows dated checklist items, upcoming recurring tasks and reminders. Future occurrences are previews, not extra copies. Expired and overridden tasks stay off the calendar.
+
+### Google Calendar
+
+1. Enable the Google Calendar API in your Google Cloud project. Configure the consent screen and create a [web application OAuth client](https://developers.google.com/identity/protocols/oauth2/web-server). Add your Google account as a test user if the app is in testing. Use the [calendar.events.owned scope](https://developers.google.com/workspace/calendar/api/auth).
+2. Register the exact authorized redirect URI `https://your-lifeos-domain.example/oauth/google/callback`, replacing the example domain with your LifeOS HTTPS hostname. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REDIRECT_URI` in the server environment or private `.env`. Use that same redirect URI. Restart LifeOS.
+3. As admin, open **System > Connections > Connect Google** and authorize the account. **Both roles will be able to see, create and edit events on this account's primary calendar.** Only connect an account appropriate to share.
+4. Choose **Calendar > Add event > Calendar > Google Calendar** to publish an event. Local events are the default and never get copied automatically. Tasks and reminders stay local. Editing a repeating Google event changes just the selected occurrence. Manage series, special events and Google deletions in Google Calendar.
+
+Google events are fetched on demand, including on month changes and every five minutes while the calendar is open. Use **Refresh calendar** for immediate changes. LifeOS saves the refresh credential encrypted using the client secret. After changing OAuth credentials, reconnect. **Disconnect** removes the saved credential without deleting events; revoke the grant in your Google Account to remove upstream authorization as well.
+
+## Apple Health
+
+Use an iPhone with [Health Auto Export](https://help.healthyapps.dev/en/health-auto-export/automations/rest-api/). This optional integration sends summaries to your own LifeOS server. Both roles can see imported measurements. It does not require an Apple password or `HEALTH_BRIDGE_SECRET`.
+
+1. As admin, choose **System > Connections > Apple Health > Generate token**. Keep the displayed Authorization value private. It is shown once, permits uploads only, and can be replaced or revoked.
+2. On the iPhone, grant read access only to the desired metrics. Create a **REST API** automation for **Health Metrics**, POST to the HTTPS endpoint shown in LifeOS (`/health/auto-export`), and add the header `Authorization` with the complete value shown, including `Bearer `.
+3. Choose **JSON**, **Version 2**, **Summarize Data** on, **Time Grouping: Days**. Start with today or a few recent days. Supported daily metrics include steps, sleep, heart rate, resting heart rate, weight, active energy and walking/running distance. See the [metric format](https://help.healthyapps.dev/en/health-auto-export/export-format/health-metrics/).
+4. Run a manual export with the phone unlocked. Check **Health > Measurements** for the last upload and updated count, then enable scheduled exports. Repeating a day updates its values instead of adding copies. Avoid logging the same daily totals manually or through another bridge.
 
 ## Discord and alerts
 

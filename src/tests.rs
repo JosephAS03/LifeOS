@@ -11,6 +11,7 @@ use tower::ServiceExt;
 fn app() -> web::App {
     let http = reqwest::Client::new();
     web::App {
+        google: None,
         simplefin: None,
         db: db::Db::open(":memory:", UTC).unwrap(),
         bot: discord::Bot::new(http.clone(), true),
@@ -499,8 +500,188 @@ async fn decay_and_calendar_summary() -> Result<()> {
 }
 
 #[tokio::test]
+async fn calendar_for_both_roles() -> Result<()> {
+    let mut state = app();
+    state.db = db::Db::open(":memory:", chrono_tz::America::New_York)?;
+    for (id, role) in [("test", web::Role::User), ("owner", web::Role::Admin)] {
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(id.into(), (db::now() + 300, role));
+    }
+    let router = web::router(state.clone());
+    let user = "lifeos=test";
+    for path in [
+        "admin/google/connect",
+        "admin/google/finish",
+        "admin/google/disconnect",
+        "admin/health/key",
+        "admin/sessions/end",
+    ] {
+        assert_eq!(request(&router, path, user, json!({})).await.0, 403);
+    }
+    let mut event =
+        json!({"title":"Conference","start":"2026-03-08","finish":"2026-03-08","all_day":true});
+    assert_eq!(
+        request(&router, "calendar/save", "", event.clone()).await.0,
+        401
+    );
+    let saved = request(&router, "calendar/save", user, event.clone()).await;
+    assert_eq!(saved.0, 200);
+    let args = json!({"date":"2026-03-25"});
+    let result = request(&router, "calendar/month", "lifeos=owner", args.clone())
+        .await
+        .2;
+    let item = &result["items"][0];
+    assert_eq!(
+        item["finish"].as_i64().unwrap() - item["due"].as_i64().unwrap(),
+        23 * 3600
+    );
+    event["id"] = item["id"].clone();
+    event["start"] = json!("2026-03-08T02:30");
+    event["finish"] = json!("2026-03-08T11:30");
+    event["all_day"] = json!(false);
+    assert_eq!(
+        request(&router, "calendar/save", user, event.clone())
+            .await
+            .0,
+        400
+    );
+    event["start"] = json!("2026-03-08T09:30");
+    assert_eq!(
+        request(&router, "calendar/save", user, event.clone())
+            .await
+            .0,
+        200
+    );
+    let existing = request(&router, "calendar/month", user, args.clone())
+        .await
+        .2;
+    assert_eq!(existing["items"].as_array().unwrap().len(), 1);
+    assert_eq!(existing["items"][0]["all_day"], 0);
+    assert_eq!(
+        request(
+            &router,
+            "calendar/remove",
+            user,
+            json!({"id":saved.2["id"]})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        request(&router, "calendar/month", user, args).await.2["items"],
+        json!([])
+    );
+    assert_eq!(
+        request(&router, "admin/sessions/end", "lifeos=owner", json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(request(&router, "state", user, Value::Null).await.0, 401);
+    Ok(())
+}
+
+#[tokio::test]
+async fn calendar_projection_excludes_hidden_and_preserves_cursors() -> Result<()> {
+    app().db.run(|c|{
+        let today=db::day(UTC);
+        let start=db::now()+86400;
+        c.execute("INSERT INTO rules(title,category,due,decay,frequency,every,lead) VALUES('Planned','Test',?,12,'daily',1,0)",[start])?;
+        c.execute("INSERT INTO reminders(message,due,frequency,every) VALUES('Call',?,'daily',1)",[start])?;
+        c.execute("INSERT INTO tasks(title,category,due) VALUES('Hidden','Test',?)",[start])?;
+        c.execute("INSERT INTO task_overrides VALUES('task:1',?),('1:'||?1,?1)",[start])?;
+        let [from,_]=db::date_bounds(today,today,UTC)?;
+        let items=calendar::month(c,[from,start+2*86400],UTC)?;
+        assert_eq!(items.iter().filter(|i|i["kind"]=="task").count(),1);
+        assert_eq!(items.iter().filter(|i|i["kind"]=="reminder").count(),2);
+        assert_eq!(c.query_row("SELECT due FROM rules",[],|r|r.get::<_,i64>(0))?,start);
+        assert_eq!(c.query_row("SELECT count(*) FROM tasks",[],|r|r.get::<_,i64>(0))?,1);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn apple_import_revocation_and_daily_replacement() -> Result<()> {
+    let mut state = app();
+    state.preview = false;
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("owner".into(), (db::now() + 300, web::Role::Admin));
+    let router = web::router(state.clone());
+    let admin = "lifeos=owner";
+    let key = request(
+        &router,
+        "admin/health/key",
+        admin,
+        json!({"action":"generate"}),
+    )
+    .await
+    .2;
+    let token = key["token"].as_str().unwrap();
+    let upload = |token: &str, steps: i64| {
+        let data = json!({"data":{"metrics":[
+            {"name":"step_count","data":[{"date":"2026-03-08 00:00:00 -0500","qty":steps}]},
+            {"name":"sleep_analysis","data":[{"date":"2026-03-08","totalSleep":7.5}]},
+            {"name":"heart_rate","data":[{"date":"2026-03-08","Avg":72}]},
+            {"name":"resting_heart_rate","data":[{"date":"2026-03-08","qty":60}]}]}});
+        router.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/health/auto-export")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(data.to_string()))
+                .unwrap(),
+        )
+    };
+    assert_eq!(upload("invalid", 12).await?.status(), 401);
+    for steps in [200, 200, 350] {
+        assert_eq!(upload(token, steps).await?.status(), 200);
+    }
+    state
+        .db
+        .run(|c| {
+            let s = db::summary(c, "2026-03-08".parse()?, UTC)?;
+            assert_eq!(s["steps"], 350.0);
+            assert_eq!(s["sleep"], 7.5);
+            assert_eq!(s["pulse"], 72.0);
+            assert_eq!(s["resting_pulse"], 60.0);
+            Ok(())
+        })
+        .await?;
+    assert!(!request(&router, "state", admin, Value::Null)
+        .await
+        .2
+        .to_string()
+        .contains(token));
+    assert_eq!(
+        request(
+            &router,
+            "admin/health/key",
+            admin,
+            json!({"action":"revoke"})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(upload(token, 900).await?.status(), 401);
+    Ok(())
+}
+
+#[tokio::test]
 async fn override_only_todays_occurrences() -> Result<()> {
     let state = app();
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("admin".into(), (db::now() + 300, web::Role::Admin));
     state
         .sessions
         .lock()
@@ -525,7 +706,24 @@ async fn override_only_todays_occurrences() -> Result<()> {
         })
         .await?;
     let router = web::router(state.clone());
-    let cookie = "lifeos=test";
+    assert_eq!(
+        request(&router, "state?overrides=true", "lifeos=test", Value::Null)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        request(
+            &router,
+            "tasks/override",
+            "lifeos=test",
+            json!({"day":day,"keys":["task:1"],"skip":true})
+        )
+        .await
+        .0,
+        403
+    );
+    let cookie = "lifeos=admin";
     let items = request(&router, "state?overrides=true", cookie, Value::Null)
         .await
         .2;

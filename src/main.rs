@@ -1,6 +1,9 @@
+mod calendar;
 mod db;
 mod delivery;
 mod discord;
+mod google;
+mod health;
 mod import;
 mod simplefin;
 mod tasks;
@@ -111,6 +114,11 @@ async fn main() -> Result<()> {
         },
     )?;
     let app = web::App {
+        google: if preview {
+            None
+        } else {
+            google::Google::configured()
+        },
         simplefin: if preview {
             None
         } else {

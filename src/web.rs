@@ -27,6 +27,7 @@ use std::{
 
 #[derive(Clone)]
 pub struct App {
+    pub google: Option<crate::google::Google>,
     pub simplefin: Option<crate::simplefin::SimpleFin>,
     pub db: Db,
     pub bot: Bot,
@@ -98,7 +99,10 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
                     | "/api/tasks/create"
                     | "/api/tasks/complete"
                     | "/api/tasks/reopen"
-                    | "/api/tasks/override"
+                    | "/api/calendar/month"
+                    | "/api/calendar/save"
+                    | "/api/calendar/remove"
+                    | "/api/calendar/google"
                     | "/api/reminders"
                     | "/api/cancel"
                     | "/api/health"
@@ -347,7 +351,7 @@ async fn state(
 ) -> Api {
     let tz = app.db.1;
     let admin = role == Role::Admin;
-    if !admin && view.manage == Some(true) {
+    if !admin && (view.manage == Some(true) || view.overrides == Some(true)) {
         return Err(Failure(
             StatusCode::FORBIDDEN,
             "Administrator access required.".into(),
@@ -362,9 +366,15 @@ async fn state(
             data["user_username"] = json!(delivery::get(c, "user_username")?);
             if admin {
                 data["user_configured"] = json!(user_hash(c)?.is_some());
+                data["apple_enabled"] = json!(delivery::get(c, "apple_key")?.is_some());
             } else {
                 data["rules"] = json!([]);
             }
+            data["apple_last"] =
+                json!(delivery::get(c, "apple_last")?.and_then(|s| s.parse::<i64>().ok()));
+            data["apple_count"] =
+                json!(delivery::get(c, "apple_count")?.and_then(|s| s.parse::<i64>().ok()));
+            data["google_connected"] = json!(delivery::get(c, "google_refresh")?.is_some());
             if view.task_summary.unwrap_or(false) {
                 let today = db::day(tz);
                 data["task_summary"] =
@@ -380,9 +390,20 @@ async fn state(
         })
         .await?;
     if admin {
+        data["google_configured"] = json!(app.google.is_some());
+        data["user_sessions"] = json!(app
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(until, r)| *until > db::now() && *r == Role::User)
+            .count());
         data["github"] = json!(app.updates.status().await);
         data["discord"] = json!(app.bot.status.read().await.as_str());
         data["voice_monkey"] = json!(app.voice.is_some());
+    }
+    if app.google.is_none() {
+        data["google_connected"] = json!(false);
     }
     data["preview"] = json!(app.preview);
     data["simplefin"] = json!(app.simplefin.is_some());
@@ -528,6 +549,139 @@ async fn sync(State(app): State<App>) -> Api {
     ))
 }
 
+async fn sign_out_user(State(app): State<App>) -> Api {
+    let _lock = app.auth_lock.lock().await;
+    app.sessions
+        .lock()
+        .unwrap()
+        .retain(|_, (_, role)| *role == Role::Admin);
+    Ok(Json(json!({"ok":true})))
+}
+async fn apple_key(State(app): State<App>, Json(input): Json<Value>) -> Api {
+    if app.preview {
+        return Err(Failure(
+            StatusCode::FORBIDDEN,
+            "Device imports are disabled in preview.".into(),
+        ));
+    }
+    let token = match input["action"].as_str() {
+        Some("generate") => Some(hex::encode(rand::random::<[u8; 32]>())),
+        Some("revoke") => None,
+        _ => {
+            return Err(Failure(
+                StatusCode::BAD_REQUEST,
+                "Invalid token action".into(),
+            ))
+        }
+    };
+    let hashed = token
+        .as_ref()
+        .map(|t| hex::encode(Sha256::digest(t.as_bytes())));
+    app.db
+        .run(move |c| {
+            if let Some(hash) = hashed {
+                delivery::set(c, "apple_key", &hash)?;
+            } else {
+                c.execute("DELETE FROM settings WHERE key='apple_key'", [])?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({"token":token})))
+}
+async fn apple_import(State(app): State<App>, h: HeaderMap, body: Bytes) -> Api {
+    if app.preview {
+        return Err(denied());
+    }
+    let token = h
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|s| s.len() == 64)
+        .ok_or_else(denied)?;
+    let hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let tz = app.db.1;
+    let result = app
+        .db
+        .run(move |c| {
+            if delivery::get(c, "apple_key")?.as_deref() != Some(hash.as_str()) {
+                return Ok(None);
+            }
+            let input = serde_json::from_slice(&body).context("Expected a JSON body.")?;
+            Ok(Some(crate::health::import(c, tz, &input)?))
+        })
+        .await?;
+    Ok(Json(result.ok_or_else(denied)?))
+}
+async fn google_auth(
+    State(app): State<App>,
+    Path(action): Path<String>,
+    h: HeaderMap,
+    Json(input): Json<Value>,
+) -> Api {
+    let g = app
+        .google
+        .context("Configure the Google Calendar client in .env first.")?;
+    Ok(Json(match action.as_str() {
+        "connect" => g.start(session(&h)).await?,
+        "finish" => g.finish(&app.db, &app.http, session(&h), &input).await?,
+        "disconnect" => g.disconnect(&app.db).await?,
+        _ => {
+            return Err(Failure(
+                StatusCode::NOT_FOUND,
+                "Unknown Google action.".into(),
+            ))
+        }
+    }))
+}
+async fn calendar_month(State(app): State<App>, Json(input): Json<Value>) -> Api {
+    let tz = app.db.1;
+    let date = input["date"]
+        .as_str()
+        .unwrap_or_default()
+        .parse()
+        .context("Invalid date")?;
+    let bounds = crate::calendar::bounds(date, tz)?;
+    let (mut items, connected) = app
+        .db
+        .run(move |c| {
+            Ok((
+                crate::calendar::month(c, bounds, tz)?,
+                delivery::get(c, "google_refresh")?.is_some(),
+            ))
+        })
+        .await?;
+    let mut warning = None;
+    if let Some(g) = app.google.filter(|_| connected) {
+        match g.events(&app.db, &app.http, bounds).await {
+            Ok(remote) => items.extend(remote),
+            Err(e) => warning = Some(e.to_string()),
+        }
+    }
+    items.sort_by_key(|v| v["due"].as_i64());
+    Ok(Json(json!({"items":items,"warning":warning})))
+}
+async fn local_event(State(app): State<App>, Json(input): Json<crate::calendar::Event>) -> Api {
+    let tz = app.db.1;
+    Ok(Json(app.db.run(move |c| input.save(c, tz)).await?))
+}
+async fn remove_event(State(app): State<App>, Json(input): Json<Value>) -> Api {
+    let id = input["id"].as_i64().context("Invalid event")?;
+    app.db
+        .run(move |c| {
+            anyhow::ensure!(
+                c.execute("DELETE FROM events WHERE id=?", [id])? == 1,
+                "Event not found"
+            );
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn google_event(State(app): State<App>, Json(input): Json<crate::calendar::Event>) -> Api {
+    let g = app.google.context("Google Calendar is not configured.")?;
+    Ok(Json(g.save(&app.db, &app.http, input).await?))
+}
 async fn bridge(State(app): State<App>, h: HeaderMap, body: Bytes) -> Api {
     let secret = setting("HEALTH_BRIDGE_SECRET")
         .filter(|_| !app.preview)
@@ -572,6 +726,13 @@ pub fn router(app: App) -> Router {
         .route("/api/login", post(login))
         .route("/api/admin/user", post(set_user))
         .route("/api/admin/user/setup", post(user_code))
+        .route("/api/admin/sessions/end", post(sign_out_user))
+        .route("/api/admin/health/key", post(apple_key))
+        .route("/api/admin/google/{action}", post(google_auth))
+        .route("/api/calendar/month", post(calendar_month))
+        .route("/api/calendar/save", post(local_event))
+        .route("/api/calendar/remove", post(remove_event))
+        .route("/api/calendar/google", post(google_event))
         .route("/api/logout", post(logout))
         .route("/api/state", get(state))
         .route("/api/tasks/override", post(override_today))
@@ -584,16 +745,20 @@ pub fn router(app: App) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), guard));
     Router::new().merge(api)
         .route("/health/import",post(bridge))
+        .route("/health/auto-export",post(apple_import))
+        .route("/oauth/google/callback",get(||async{Html(include_str!("../web/index.html"))}))
         .route("/healthz",get(||async{"ok"}))
         .route("/version",get(||async{env!("CARGO_PKG_VERSION")}))
         .route("/",get(||async{Html(include_str!("../web/index.html"))}))
         .route("/lake.jpg",get(||async{([(header::CONTENT_TYPE,"image/jpeg")],include_bytes!("../web/lake.jpg").as_slice())}))
         .route("/app.js",get(||async{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../web/app.js"))}))
+        .route("/calendar.js",get(||async{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../web/calendar.js"))}))
         .route("/app.css",get(||async{([(header::CONTENT_TYPE,"text/css")],include_str!("../web/app.css"))}))
         .route("/icons.svg",get(||async{([(header::CONTENT_TYPE,"image/svg+xml")],include_str!("../web/icons.svg"))}))
         .layer(middleware::from_fn(|req:Request,next:Next|async move{
             let mut res=next.run(req).await;
             res.headers_mut().insert(header::CACHE_CONTROL,"no-store".parse().unwrap());
+            res.headers_mut().insert(header::REFERRER_POLICY,"no-referrer".parse().unwrap());
             res.headers_mut().insert(header::CONTENT_SECURITY_POLICY,"default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'".parse().unwrap());
             res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS,"nosniff".parse().unwrap());
             res

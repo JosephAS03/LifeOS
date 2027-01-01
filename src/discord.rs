@@ -212,10 +212,11 @@ fn health(c: &Connection, day: chrono::NaiveDate, tz: Tz) -> Result<String> {
             .unwrap_or_else(|| "n/a".into())
     };
     Ok(format!(
-        "Health for {day}\nSteps: {}\nSleep hours: {}\nAverage heart rate: {}\nWeight: {}",
+        "Health for {day}\nSteps: {}\nSleep hours: {}\nAverage heart rate: {}\nResting heart rate: {}\nWeight: {}",
         val("steps"),
         val("sleep"),
         val("pulse"),
+        val("resting_pulse"),
         val("weight")
     ))
 }

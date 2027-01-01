@@ -61,8 +61,21 @@ pub fn overrides(c: &Connection, day: NaiveDate, tz: Tz) -> Result<Value> {
         [from, until],
     )?;
     let items = result.as_array_mut().unwrap();
+    project(c, from, until, tz, items, true)?;
+    items.sort_by_key(|t| t["due"].as_i64());
+    Ok(result)
+}
+
+pub fn project(
+    c: &Connection,
+    from: i64,
+    until: i64,
+    tz: Tz,
+    items: &mut Vec<Value>,
+    include_skipped: bool,
+) -> Result<()> {
     let mut rules = c.prepare(
-        "SELECT id,title,category,due,frequency,every,ends FROM rules
+        "SELECT id,title,category,due,frequency,every,ends,decay FROM rules
         WHERE active=1 AND due<? AND (ends IS NULL OR ends>=?)",
     )?;
     let mut cursor = rules.query([until, from])?;
@@ -78,6 +91,7 @@ pub fn overrides(c: &Connection, day: NaiveDate, tz: Tz) -> Result<Value> {
         let frequency = r.get::<_, String>(4)?;
         let every = r.get::<_, u32>(5)?;
         let ends = r.get::<_, Option<i64>>(6)?;
+        let decay = r.get::<_, f64>(7)?;
         ensure!((1..=365).contains(&every), "Invalid schedule interval");
         if frequency == "hourly" && due < from {
             let step = i64::from(every) * 3600;
@@ -89,15 +103,18 @@ pub fn overrides(c: &Connection, day: NaiveDate, tz: Tz) -> Result<Value> {
                 let (exists, skipped) = lookup.query_row(params![key, due], |r| {
                     Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?))
                 })?;
-                if !exists {
-                    items.push(json!({"key":key,"title":title,"category":category,"due":due,"skipped":skipped}));
+                let expires = (decay > 0.).then(|| due + (decay * 3600.).round() as i64);
+                if !exists
+                    && (include_skipped
+                        || (skipped == 0 && expires.is_none_or(|ts| ts > crate::db::now())))
+                {
+                    items.push(json!({"kind":"task","key":key,"title":title,"category":category,"due":due,"skipped":skipped,"expires":expires}));
                 }
             }
             due = advance(due, &frequency, every, tz)?;
         }
     }
-    items.sort_by_key(|t| t["due"].as_i64());
-    Ok(result)
+    Ok(())
 }
 
 #[derive(Deserialize)]

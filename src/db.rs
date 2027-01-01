@@ -97,7 +97,8 @@ pub fn summary(c: &Connection, date: NaiveDate, tz: Tz) -> Result<Value> {
     let [from, to] = date_bounds(date, date, tz)?;
     Ok(c.query_row("SELECT json_object('steps',coalesce(sum(value) FILTER(WHERE metric='step_count'),0),
         'sleep',round(coalesce(sum(value) FILTER(WHERE metric IN ('sleep_hours','sleep_interval')),0),2),
-        'pulse',round(avg(value) FILTER(WHERE metric IN ('heart_rate','resting_heart_rate')),1),
+        'pulse',round(avg(value) FILTER(WHERE metric='heart_rate'),1),
+        'resting_pulse',round(avg(value) FILTER(WHERE metric='resting_heart_rate'),1),
         'weight',(SELECT value FROM health WHERE metric='weight' AND at>=?1 AND at<?2 ORDER BY at DESC,id DESC LIMIT 1))
         FROM health WHERE at>=?1 AND at<?2",[from,to],|r|r.get(0))?)
 }

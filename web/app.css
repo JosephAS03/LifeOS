@@ -126,6 +126,67 @@ h2 small{background:var(--light);border-radius:4px;padding:3px 7px;color:var(--g
 .override-group .pick:first-child{background:#f6f8f7;font-weight:650}
 .override-group{margin-bottom:22px}
 .integration+h2{margin-top:32px}
+.integration .actions{flex-direction:column}
+.integration .danger{color:#af3b2a}
+.table-filter,.health-overview{display:flex;align-items:end;flex-wrap:wrap;gap:14px;padding:18px 0;border-block:1px solid var(--rule)}
+.table-filter label{flex:1 1 150px;margin:0;font-size:13px}
+.table-filter label:first-child{flex-grow:2}
+.table-filter small{align-self:center}
+.health-overview{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:28px}
+.health-overview small{display:flex;align-items:center;gap:8px}
+.health-overview strong{display:block;font-size:22px;font-weight:600;margin-top:8px}
+.health-overview svg{color:var(--green)}
+.health-overview div+div svg{color:#725fbe}
+.health-overview div:nth-child(n+3) svg{color:#b64251}
+.month-head,.filters{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:18px}
+.month-head{justify-content:space-between}
+.month-head h2{width:170px;justify-content:center}
+[data-action=cal-prev] svg{transform:rotate(180deg)}
+.filters{gap:6px}
+.filters button{font-size:13px;padding:5px 10px;min-height:32px;border-color:transparent}
+.filters button[aria-pressed=true]{background:#edf3f0;border-color:#ccdcd5}
+.calendar-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(245px,28%);gap:30px}
+.month-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));align-self:start;gap:1px;background:var(--rule);border:1px solid var(--rule);border-radius:6px;overflow:hidden}
+.month-grid strong{padding:9px;text-align:center;background:#f5f8f6;color:#63726c;font-size:12px;font-weight:600}
+.month-grid .off{background:#f8faf9}
+.day{display:flex;align-items:stretch;flex-direction:column;justify-content:start;gap:3px;padding:6px;min-width:0;height:109px;border:0;border-radius:0;text-align:left}
+.day b{display:grid;place-items:center;font-weight:500;width:26px;height:26px;font-size:13px;border-radius:50%}
+.day.today b{background:var(--green);color:white}
+.day[aria-pressed=true]{box-shadow:inset 0 0 0 2px var(--green);background:#f3fcf8}
+.day:focus-visible{outline-offset:-3px}
+.type-task{--kind:#127b54;--fill:#e4f6ed}
+.type-reminder{--kind:#995514;--fill:#fff1d9}
+.type-google{--kind:#7753a5;--fill:#f2eafa}
+.type-event{--kind:#2366a8;--fill:#e9f2ff}
+.entry{background:var(--fill);color:var(--kind);font-size:12px;padding:1px 4px;border-radius:3px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.dots{display:none}
+.dots i,.filters i,.agenda-item i{background:var(--kind);width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.agenda>small{display:block;margin:5px 0 16px}
+.agenda-item{display:flex;align-items:flex-start;gap:10px;border-top:1px solid var(--rule);padding:14px 0}
+.agenda-item i{margin-top:7px}
+.agenda-item div{flex:1;display:grid;gap:4px;overflow-wrap:anywhere}
+.agenda-item strong{font-weight:600}
+.event-source{font-size:13px;color:var(--muted);margin:12px 0}
+@media(max-width:1090px){
+ .calendar-body{grid-template-columns:1fr}
+ .month-grid{min-width:0}
+}
+@media(max-width:720px){
+ .health-overview{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 8px}
+ .health-overview small{font-size:12px;gap:4px}
+ .health-overview strong{font-size:16px}
+ .health-overview svg{width:14px}
+ .month-head h2{width:140px;font-size:16px}
+ .month-head .actions{gap:0}
+ .month-head button{padding:5px}
+ .month-grid strong{padding:7px 0}
+ .day{height:54px;align-items:center;padding:6px 0}
+ .day .entry,.day small{display:none}
+ .dots{display:flex;gap:3px}
+ .dots i{width:5px;height:5px}
+ .filters button{padding:4px;gap:4px;font-size:12px}
+ .table-filter label:first-child{flex-basis:100%}
+}
 .toolbar{padding:12px 0;min-height:66px}
 .toolbar strong{font-size:14px;margin-right:auto}
 .scroll{overflow:auto}

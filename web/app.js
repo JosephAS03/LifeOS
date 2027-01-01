@@ -5,11 +5,11 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, ch => '&#'+ch.charCodeAt(0)
 const icon = id => '<svg aria-hidden="true"><use href="/icons.svg#'+id+'"/></svg>';
 const btn = (action, id, label, cls='') => `<button type="button" data-action="${action}" class="${cls}" title="${label}" aria-label="${label}">${icon(id)}${cls.includes('plain')?'':label}</button>`;
 const pages = {
-  today:['Today','layout-dashboard'], tasks:['Tasks','list-checks'], override:['Override','calendar-clock'], reminders:['Reminders','bell'],
+  today:['Today','layout-dashboard'], tasks:['Tasks','list-checks'], calendar:['Calendar','calendar-days'], reminders:['Reminders','bell'],
   health:['Health','heart-pulse'], mood:['Mood','smile'], finance:['Finance','wallet'], timeline:['Timeline','history'],
-  manage:['Task manager','sliders-horizontal'], rules:['Recurring tasks','repeat-2'], settings:['System','settings-2']
+  manage:['Task manager','sliders-horizontal'], rules:['Recurring tasks','repeat-2'], override:['Override','calendar-clock'], settings:['System','settings-2']
 };
-const adminPage = name => ['manage','rules','settings'].includes(name);
+const adminPage = name => ['manage','rules','override','settings'].includes(name);
 function nav(){
   const name=location.hash.slice(1);
   if(data?.role==='user'&&adminPage(name))return 'today';
@@ -19,6 +19,7 @@ let data, page, seq=0, timer, busy=0, writes=Promise.resolve();
 let selected=new Set(), sort='', direction=1;
 let serverOffset=0, expiryTimer, range=null, categoryFilter='';
 let restoring=false;
+let managerSearch='',managerStatus='',managerCategory='';
 const tests=new Map();
 const now = () => Math.floor((Date.now()+serverOffset)/1000);
 const stamp = (ts,fmt={month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) =>
@@ -42,6 +43,7 @@ function toast(msg){
   clearTimeout(timer); timer=setTimeout(()=>o.hidden=true,5000);
 }
 function signedOut(){
+  calendarDay='';calendarFilter='all';
   clearTimeout(expiryTimer);range=null;categoryFilter='';
   seq++; data=null; page=null; selected.clear();tests.clear();
   $('dialog').close(); $('main').replaceChildren(); $('#console').hidden=true;$('#editor').replaceChildren();
@@ -101,18 +103,25 @@ async function refresh(){
   if(id!==seq || view!==nav())return;
   if(next.role==='user'&&adminPage(view)){location.replace('#today');return refresh();}
   serverOffset=next.server_ms-(started+Date.now())/2;
-  if(page!==view){selected.clear();sort='';direction=1;restoring=false;window.scrollTo(0,0);}
+  if(view==='calendar'){
+    calendarDay ||= next.today;
+    next.calendar=await api('calendar/month',{date:calendarDay});
+    if(id!==seq||view!==nav())return;
+    if(!next.google_connected&&calendarFilter==='google')calendarFilter='all';
+  }
+  if(page!==view){selected.clear();sort='';direction=1;restoring=false;managerSearch=managerStatus=managerCategory='';window.scrollTo(0,0);}
   page=view;data=next;
   $('#auth').hidden=true; $('#console').hidden=false;
   render();
 }
-function bg(){if(!busy && !$('dialog').open && !document.hidden && !$('#range:focus-within')) refresh().catch(e=>{if(data)toast(e.message)});}
+function bg(){if(!busy && !$('dialog').open && !document.hidden && !$('#range:focus-within,.table-filter:focus-within')) refresh().catch(e=>{if(data)toast(e.message)});}
 document.addEventListener('visibilitychange',()=>{
   if(!data||document.hidden)return;
   if(['today','tasks','manage'].includes(page))render();
   bg();
 });
-setInterval(()=>{if(data)bg()},20000);
+setInterval(()=>{if(data&&page!=='calendar')bg()},20000);
+setInterval(()=>{if(data&&page==='calendar')bg()},300000);
 window.onhashchange=()=>{document.body.classList.remove('expanded');if(data)refresh().catch(e=>toast(e.message))};
 $('#menu').onclick=()=>document.body.classList.toggle('expanded');
 function title(label,buttons=''){
@@ -366,6 +375,17 @@ function system(){
     <h2>${icon('lock-keyhole')} User account</h2>
     <div class="integration"><div><strong>${esc(data.user_name||'User')}</strong><small>${data.user_configured?esc(data.user_username):'First sign-in: User / user'}</small></div>
       ${data.user_configured?btn('user-password','lock-keyhole','Reset password'):btn('user-code','lock-keyhole','Generate setup code')}</div>
+    <div class="integration"><div><strong>Active user sessions</strong><small>${data.user_sessions} signed in</small></div>
+      <button data-action="end-sessions" ${data.user_sessions?'':'disabled'}>${icon('log-out')}Sign user out</button></div>
+    <h2>${icon('cloud')} Connections</h2>
+    <div class="integration"><div><strong>Google Calendar</strong>
+      <small>${data.google_connected?'Primary calendar shared with both roles':data.google_configured?'Not connected':'OAuth client not configured'}</small></div>
+      <button data-action="google-auth" ${data.google_configured?'':'disabled'}>${icon('calendar-days')}${data.google_connected?'Disconnect':'Connect Google'}</button></div>
+    <div class="integration"><div><strong>Apple Health</strong>
+      <small>Health Auto Export / ${data.apple_enabled?'Token active':'Not connected'}</small>
+      <small>${data.apple_last?'Last upload '+stamp(data.apple_last):'No uploads yet'}</small></div>
+      <div class="actions"><button data-action="health-key" ${data.preview?'disabled':''}>${icon('lock-keyhole')}${data.apple_enabled?'Replace token':'Generate token'}</button>
+      ${data.apple_enabled?btn('revoke-health','x','Revoke token','danger'):''}</div></div>
     <h2>${icon('server')} Console</h2>
     <dl><dt>Time zone</dt><dd>${esc(data.zone)}</dd>
     <dt>Storage</dt><dd>SQLite${data.preview?' (local preview)':''}</dd><dt>SimpleFIN</dt><dd>${data.simplefin?'Configured':'Not configured'}</dd></dl></section>`;
@@ -415,9 +435,32 @@ function balanceList(){
     ${totals.map(t=>line({...t,name:'Total '+t.currency},true)+accounts.filter(a=>a.currency===t.currency).map(a=>line(a)).join('')).join('')}</section>`:'')+
     (manual.length?'<section class="balances"><h2>Manual transaction totals</h2>'+manual.map(a=>line({...a,currency:'USD'})).join('')+'</section>':'');
 }
+function managedRows(){
+  return data[collection()].filter(r=>{
+    const status=page==='rules'?(r.active?'Active':'Paused'):r.skipped?'Removed':isVisible(r)?'Visible':'Decayed';
+    return (!managerStatus||managerStatus===status||page==='manage'&&managerStatus===(r.completed?'Complete':'Incomplete'))&&
+      (!managerCategory||managerCategory===r.category)&&r.title.toLowerCase().includes(managerSearch.trim().toLowerCase());
+  });
+}
+function managerFilters(count){
+  const options=(values,chosen)=>values.map(s=>`<option ${chosen===s?'selected':''}>${esc(s)}</option>`).join('');
+  const categories=[...new Set(data[collection()].map(r=>r.category))].sort();
+  const states=page==='rules'?['Active','Paused']:['Visible','Decayed','Removed','Complete','Incomplete'];
+  return `<div class="table-filter">${field('Task','search','search',managerSearch,'placeholder="Search titles" id="manager-search"')}
+    <label>Category<select id="manager-category"><option value="">All categories</option>${options(categories,managerCategory)}</select></label>
+    <label>Status<select id="manager-status"><option value="">All statuses</option>${options(states,managerStatus)}</select></label>
+    ${btn('reset-filter','x','Reset filters','plain')}<small>${count} ${count===1?'match':'matches'}</small></div>`;
+}
+function healthOverview(){
+  const stats=[['Steps',data.summary.steps.toLocaleString(),'footprints'],['Sleep',data.summary.sleep+' h','moon'],
+    ['Average pulse',data.summary.pulse==null?'Not logged':data.summary.pulse+' bpm','heart-pulse'],
+    ['Resting pulse',data.summary.resting_pulse==null?'Not logged':data.summary.resting_pulse+' bpm','heart-pulse']];
+  return `<section class="health-overview">${stats.map(([title,val,symbol])=>`<div><small>${icon(symbol)}${title}</small><strong>${esc(val)}</strong></div>`).join('')}</section>
+  <div class="heading health-heading"><h2>Measurements</h2><small>${data.apple_last?'Apple Health: '+stamp(data.apple_last)+' / '+data.apple_count+' updated':'Today / '+esc(data.zone)}</small></div>`;
+}
 function table(){
   const cols=tables[page], bulk=management(), recurring=page==='rules';
-  const rows=data[bulk?collection():page==='mood'?'moods':page].slice();
+  const rows=bulk?managedRows():data[page==='mood'?'moods':page].slice();
   if(page==='manage')for(const t of rows)t.visible=Number(isVisible(t));
   if(page==='reminders')for(const r of rows){
     const unit={hourly:'hour',daily:'day',weekly:'week',monthly:'month',yearly:'year'}[r.frequency];
@@ -428,10 +471,12 @@ function table(){
   if(sort)rows.sort((a,b)=>direction*(typeof a[sort]==='number'&&typeof b[sort]==='number'?a[sort]-b[sort]:
     String(a[sort]??'').localeCompare(String(b[sort]??''),'en',{numeric:true,sensitivity:'base'})));
   const tools=(page==='manage'?'<a class="more" href="#task-summary">'+icon('chart-no-axes-column')+'Summary</a>':'')+
-    (recurring&&rows.length?btn('clear','trash-2','Clear all','danger'):'')+
+    (recurring&&rows.length&&rows.length===data.rules.length?btn('clear','trash-2','Clear all','danger'):'')+
     (page==='finance'&&data.simplefin?btn('sync','refresh-cw','Sync'):'')+
     btn('add','plus',({manage:'Add tasks',rules:'Add schedules',reminders:'Schedule message',mood:'Log mood',health:'Log metric',finance:'Add transaction'})[page],'primary');
   let html=title(pages[page][0],tools);
+  if(bulk)html+=managerFilters(rows.length);
+  if(page==='health')html+=healthOverview();
   if(page==='finance')html+=financeStatus()+balanceList()+'<h2 class="transactions">Transactions</h2>';
   if(!rows.length)return html+empty(pages[page][1],'No entries yet');
   if(bulk)html+=`<div class="actions toolbar"><strong>${selected.size} selected</strong>
@@ -458,7 +503,7 @@ function render(){
   $('#status').innerHTML=admin?`<a href="#settings">${g.available?'Update available':'v'+esc(g.installed)} ${icon('settings-2')}</a>`:'';
   document.title=pages[section][0]+' | LifeOS';
   const offset=$('.scroll')?.scrollLeft || 0;
-  $('main').innerHTML=({today:dashboard,tasks:checklist,override:overrideView,'task-summary':taskSummary,settings:system,timeline:()=>title('Timeline')+activity(data.timeline)})[page]?.()??table();
+  $('main').innerHTML=({today:dashboard,tasks:checklist,calendar:calendarView,override:overrideView,'task-summary':taskSummary,settings:system,timeline:()=>title('Timeline')+activity(data.timeline)})[page]?.()??table();
   for(const box of document.querySelectorAll('[data-pick]')){
     const scope=box.closest('section')||$('main');
     box.indeterminate=!box.checked&&!!scope.querySelector('[data-key]:checked');
@@ -538,12 +583,17 @@ document.addEventListener('click',async e=>{
   const b=e.target.closest('button');
   if(e.target.closest('nav a'))document.body.classList.remove('expanded');
   if(!b)return;
+  if(b.dataset.date){calendarDay=b.dataset.date;return render();}
+  if(b.dataset.kind){calendarFilter=b.dataset.kind;return render();}
   if(b.dataset.days)return changeRange(Number(b.dataset.days)===1?null:period(Number(b.dataset.days)));
   if(b.dataset.test)return testIntegration(b.dataset.test);
   if(b.dataset.check)return toggle(b);
   if(b.dataset.sort){direction=sort===b.dataset.sort?-direction:1;sort=b.dataset.sort;render();return;}
   const action=b.dataset.action;
   if(!action)return;
+  if(action.startsWith('cal-'))return calendarAction(action);
+  if(action==='reset-filter'){managerSearch=managerStatus=managerCategory='';selected.clear();return render();}
+  if(['google-auth','health-key','revoke-health','end-sessions'].includes(action))return adminAction(action,b);
   if(action==='user-code')return userCode();
   if(action==='user-password')return userPassword();
   if(['pending','removed'].includes(action)){restoring=action==='removed';selected.clear();return render();}
@@ -587,8 +637,18 @@ document.addEventListener('click',async e=>{
   }catch(e){toast(e.message)}
   finally{busy--;b.disabled=false}
 });
+document.addEventListener('input',e=>{
+  if(e.target.id!=='manager-search')return;
+  managerSearch=e.target.value;const cursor=e.target.selectionStart;
+  selected.clear();render();
+  $('#manager-search').focus();$('#manager-search').setSelectionRange(cursor,cursor);
+});
 document.addEventListener('change',e=>{
   const input=e.target;
+  if(input.id==='manager-category'||input.id==='manager-status'){
+    managerCategory=$('#manager-category').value;managerStatus=$('#manager-status').value;
+    selected.clear();return render();
+  }
   if(input.dataset.pick||input.dataset.key){
     const choices=input.dataset.key?[input]:(input.closest('section')||$('main')).querySelectorAll('[data-key]');
     for(const box of choices)selected[input.checked?'add':'delete'](box.dataset.key);
@@ -599,9 +659,53 @@ document.addEventListener('change',e=>{
     return;
   }
   if(input.id==='category'){categoryFilter=input.value;render();return;}
-  if(input.id==='all')selected=new Set(input.checked?data[collection()].map(t=>t.id):[]);
+  if(input.id==='all')selected=new Set(input.checked?managedRows().map(t=>t.id):[]);
   else if(input.dataset.select)selected[input.checked?'add':'delete'](Number(input.dataset.select));
   else return;
   render();
 });
-refresh().catch(e=>{if($('#auth').hidden){signedOut();toast(e.message)}});
+async function adminAction(action,b){
+  b.disabled=true;busy++;
+  try{
+    if(action==='google-auth'){
+      if(data.google_connected){
+        if(!confirm('Disconnect Google Calendar for both roles? Google events will be kept.'))return;
+        await api('admin/google/disconnect',{});
+      }else{
+        if(!confirm('Both LifeOS accounts will be able to view, create and edit events on the connected primary Google calendar. Continue?'))return;
+        const result=await api('admin/google/connect',{});
+        location.assign(result.url);return;
+      }
+    }else if(action==='end-sessions'){
+      if(!confirm('Sign the user out on every device?'))return;
+      await api('admin/sessions/end',{});toast('User sessions ended.');
+    }else{
+      if(data.apple_enabled&&!confirm('Invalidate the existing Health Auto Export token?'))return;
+      const {token}=await api('admin/health/key',{action:action==='health-key'?'generate':'revoke'});
+      if(token){
+        const form=$('#editor');
+        form.innerHTML=`<h2>Health Auto Export</h2><p class="update-note">Daily summaries / JSON v2</p>
+          ${field('POST endpoint','endpoint','text',location.origin+'/health/auto-export','readonly')}
+          ${field('Authorization (shown once)','header','text','Bearer '+token,'readonly')}
+          <div class="actions">${btn('close','x','Close')}</div>`;
+        form.onsubmit=e=>e.preventDefault();$('dialog').showModal();
+        form.elements.header.select();
+      }
+    }
+    await refresh();
+  }catch(e){toast(e.message);}
+  finally{busy--;b.disabled=false;}
+}
+async function start(){
+  if(location.pathname==='/oauth/google/callback'){
+    const params=new URLSearchParams(location.search);
+    history.replaceState(null,'','/#settings');
+    try{
+      if(!params.has('code'))throw Error('Google connection cancelled.');
+      await api('admin/google/finish',{code:params.get('code'),state:params.get('state')});
+      toast('Google Calendar connected.');
+    }catch(e){toast(e.message);}
+  }
+  await refresh();
+}
+start().catch(e=>{if($('#auth').hidden){signedOut();toast(e.message)}});
