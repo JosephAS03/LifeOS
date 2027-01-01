@@ -1,6 +1,6 @@
 # LifeOS
 
-A single-owner Rust web console. One process runs the dashboard, live task checklist, recurring jobs, reminders, health, mood, finance, timeline, GitHub release checks and Discord gateway. SQLite and the web assets are bundled. The old plugin, Node bot and implementation book are historical references only. Do not start the old bot alongside this one.
+A Rust web console with two roles sharing one workspace. One process runs the dashboard, live task checklist, recurring jobs, reminders, health, mood, finance, timeline, GitHub release checks and Discord gateway. SQLite and the web assets are bundled. The old plugin, Node bot and implementation book are historical references only. Do not start the old bot alongside this one.
 
 ## Wispbyte
 
@@ -16,7 +16,15 @@ Use stable Rust with a native C compiler (bundled SQLite). Run `cargo test --loc
 
 - `LIFE_OS_DB` defaults to `data/lifeos.sqlite`. The local and hosted databases are separate.
 - `LIFE_OS_TIMEZONE` defaults to `America/New_York` for daily summaries and recurring schedules. The web date inputs and displayed task times use the browser's local zone. Discord accepts RFC 3339 timestamps with an explicit timezone.
-- Use **Tasks** for the live checklist. **Task manager** includes history and bulk actions. **Recurring tasks** accepts one title per line; clear all removes schedules only. The default visibility window is four hours before a recurring task is due until 12 hours after. Zero decay disables expiry. Rule edits apply to future occurrences.
+- **Recurring tasks** accepts one title per line; clear all removes schedules only. The default visibility window is four hours before a recurring task is due until 12 hours after.
+
+## Daily use
+
+- Sign in as `admin` and open **System > User account > Set password** to enable the `user` login. No default password exists for this account. Resetting its password signs out its sessions. Both accounts share Today, Tasks, Override, Reminders, Health, Mood, Finance and Timeline. Only admin can manage task history and recurring task rules, set passwords, test integrations and install releases.
+- **Tasks > Checklist** shows visible tasks. Completed tasks expire on the same schedule as unfinished tasks. **Task manager** shows completion, visibility and expiry separately. Undated tasks and zero decay never expire. Changing a schedule's decay also updates live occurrences still using its old window.
+- **Tasks > Summary** uses inclusive due dates in the LifeOS time zone. It counts dated task records, including expired tasks, but not undated tasks, future occurrences not yet generated or tasks removed through Override.
+- **Override** removes today's incomplete tasks individually, by category or all at once. This includes recurring tasks due later today. They won't count against completion or trigger alerts, and tomorrow's schedule stays intact. Use **Override > Removed** to restore an item today.
+- **Reminders > Schedule message** can repeat hourly, daily, weekly, monthly or yearly. Choose the interval (e.g., weekly with interval 2 for every other week). Cancel a series from its row. Discord's `/message-me` also accepts `frequency` and `every`.
 
 ## Discord and alerts
 
@@ -25,7 +33,7 @@ In **System > Notifications**, **Test Discord** sends a private DM to the config
 Set `DISCORD_TOKEN` and `DISCORD_USER_ID` (the owner's numeric Discord ID, not the application ID). Invite the application with the bot and applications.commands scopes, enable DMs from the bot, and restart LifeOS. `DISCORD_CLIENT_ID` is an optional consistency check. Set `DISCORD_GUILD_ID` for guild registration or omit for global registration. Check **System** for connection status. No webhook, WordPress account, OAuth redirect, or separate command registration script is required.
 
 - Commands: `/today`, `/moment`, `/mood`, `/task-add`, `/task-done`, `/task-snooze`, `/health-summary`, `/finance-recent`, `/message-me`. Only the configured owner may read or write data. Replies are private.
-- Due tasks and scheduled messages are dispatched every minute, with a 9:30 PM Eastern sign-in reminder. Set `VOICE_MONKEY_TOKEN` and `VOICE_MONKEY_DEVICE` to also announce due tasks and scheduled messages. Configure destinations before scheduling messages.
+- The scheduler checks every 15 seconds for due tasks, scheduled messages and a final reminder for unfinished tasks 15 minutes before expiry. Tasks with the same cutoff are grouped. During that final window only the final reminder is sent. Discord and Voice Monkey track successful delivery separately. Set `VOICE_MONKEY_TOKEN` and `VOICE_MONKEY_DEVICE` to also announce messages and task alerts. The 9:30 PM Eastern sign-in reminder uses Discord only.
 
 ## Updates
 
@@ -35,14 +43,14 @@ Set `DISCORD_TOKEN` and `DISCORD_USER_ID` (the owner's numeric Discord ID, not t
 
 Only the configured official repository `JosephAS03/LifeOS` is eligible. The installer trusts its release publishers. It verifies the ZIP against the GitHub API's SHA-256 digest (not an independent signature), extracts only the root executable, checks its reported version, saves the current executable as `lifeos.previous`, and atomically replaces the running file before restarting. If launch fails, the previous executable is restored. If the new process starts but then fails, stop the server and restore `lifeos.previous` under the startup filename. Keep a separate data backup for schema changes.
 
-To publish, bump the version in Cargo.toml, refresh Cargo.lock, commit the code and workflow, then push a matching tag such as `v1.0.4`. GitHub Actions tests the code and publishes a Linux musl ZIP and checksums.
+To publish an update, bump the version in Cargo.toml, refresh Cargo.lock, commit and push the code, then push a **matching tag**. For example, for version 1.0.5, run `git tag -a v1.0.5 -m "LifeOS 1.0.5"` and `git push origin v1.0.5`. Wait for **Actions > LifeOS for Wispbyte** to finish testing and publishing the Linux ZIP and checksums before choosing **Check now**. Never reuse a published version.
 
 ## Health and finance
 
 - Set `HEALTH_BRIDGE_SECRET` to enable `POST /health/import`. Supply `X-LifeOS-Timestamp` (RFC 3339), `X-LifeOS-Nonce` (unique), and `X-LifeOS-Signature` (hex HMAC SHA-256 of `{timestamp}.{nonce}.POST./health/import.{rawBody}`). Send JSON with a source and records, e.g. `{"source":"phone","records":[{"source_id":"sample-1","type":"step_count","start_at":"2026-05-12T15:00:00Z","value":100}]}`. Use start_at and end_at for sleep_interval.
 - For SimpleFIN Bridge, paste your setup token into `SIMPLEFIN_SETUP_TOKEN` on the server and restart. If you already entered a token in `SIMPLEFIN_ACCESS_URL`, leave it there. Both settings accept a setup token or an existing access URL; the setup setting takes priority. Use only one.
 - LifeOS exchanges a new Bridge token once and stores the encrypted access credential in SQLite. Keep the same environment value for subsequent restarts, and back it up separately from the database. Revoking a connection or losing the saved credential requires a fresh token. To disconnect, revoke access at SimpleFIN Bridge and clear both settings before restarting.
-- Finance syncs the last 90 days of posted transactions on startup, every 23 hours, or via **Finance > Sync**. The latest result appears above the transaction list. The console displays USD. See the [SimpleFIN protocol](https://www.simplefin.org/protocol.html) for details.
+- Finance syncs account balances and the last 90 days of posted transactions on startup, every 23 hours, or via **Finance > Sync**. Totals use reported balances grouped by currency. Check the balance timestamps, especially after a partial sync. Manual transaction totals and the transaction list use USD. See the [SimpleFIN protocol](https://www.simplefin.org/protocol.html) for details.
 
 ## Optional one-time migration
 
