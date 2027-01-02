@@ -605,6 +605,71 @@ async fn calendar_projection_excludes_hidden_and_preserves_cursors() -> Result<(
 }
 
 #[tokio::test]
+async fn large_apple_exports_and_batching() -> Result<()> {
+    let mut state = app();
+    state.preview = false;
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("owner".into(), (db::now() + 300, web::Role::Admin));
+    let router = web::router(state.clone());
+    let key = request(
+        &router,
+        "admin/health/key",
+        "lifeos=owner",
+        json!({"action":"generate"}),
+    )
+    .await
+    .2;
+    let token = key["token"].as_str().unwrap();
+    let upload = |token: &str, body: Body| {
+        router.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/health/auto-export")
+                .header("authorization", format!("Bearer {token}"))
+                .body(body)
+                .unwrap(),
+        )
+    };
+    let extra = json!({"name":"unsupported","data":[{"note":"x".repeat(3 * 1024 * 1024)}]});
+    let steps = json!({"name":"step_count","data":[{"date":"2026-04-01","qty":123}]});
+    let large = json!({"data":{"metrics":[extra,steps]}}).to_string();
+    let response = upload(token, Body::from(large.clone())).await?;
+    assert_eq!(response.status(), 200);
+    let outcome: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
+    assert_eq!(outcome, json!({"updated":1,"skipped":1}));
+    assert_eq!(
+        upload(&"z".repeat(64), Body::from(large.clone()))
+            .await?
+            .status(),
+        401
+    );
+    let other = Request::builder()
+        .method("POST")
+        .uri("/health/import")
+        .body(Body::from(large))?;
+    assert_eq!(router.clone().oneshot(other).await?.status(), 413);
+    let skipped = json!({"metrics":[extra]}).to_string();
+    assert_eq!(upload(token, Body::from(skipped)).await?.status(), 200);
+    let repeated = json!({"metrics":[steps,steps]}).to_string();
+    assert_eq!(upload(token, Body::from(repeated)).await?.status(), 400);
+    let over = upload(token, Body::from(vec![b' '; 32 * 1024 * 1024 + 1])).await?;
+    assert_eq!(over.status(), 413);
+    let error: Value = serde_json::from_slice(&to_bytes(over.into_body(), 1024).await?)?;
+    assert!(error["error"].as_str().unwrap().contains("Batch Requests"));
+    state
+        .db
+        .run(|c| {
+            assert_eq!(db::summary(c, "2026-04-01".parse()?, UTC)?["steps"], 123.0);
+            assert_eq!(delivery::get(c, "apple_count")?.as_deref(), Some("1"));
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn apple_import_revocation_and_daily_replacement() -> Result<()> {
     let mut state = app();
     state.preview = false;

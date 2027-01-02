@@ -50,6 +50,8 @@ Use an iPhone with [Health Auto Export](https://help.healthyapps.dev/en/health-a
 3. Choose **JSON**, **Version 2**, **Summarize Data** on, **Time Grouping: Days**. Start with today or a few recent days. Supported daily metrics include steps, sleep, heart rate, resting heart rate, weight, active energy and walking/running distance. See the [metric format](https://help.healthyapps.dev/en/health-auto-export/export-format/health-metrics/).
 4. Run a manual export with the phone unlocked. Check **Health > Measurements** for the last upload and updated count, then enable scheduled exports. Repeating a day updates its values instead of adding copies. Avoid logging the same daily totals manually or through another bridge.
 
+**Large exports:** Enable **Batch Requests** in the REST API automation. LifeOS accepts up to 32 MiB per authenticated Apple Health request. If you see HTTP 413, shorten the date range or select fewer metrics and run again. Start with **Today**, then use **Default** for regular syncs. Avoid **Since Last Sync**: a partial day's data can replace the full daily total. Send daily summaries, not raw samples. The updated count reflects the last batch with supported measurements, not the entire export.
+
 ## Discord and alerts
 
 In **System > Notifications**, **Test Discord** sends a private DM to the configured owner. **Test Voice Monkey** requests a spoken announcement on the configured speaker. Each button contacts only its named service, without scheduling a reminder. An accepted announcement does not confirm that the speaker played it. Both tests are disabled in preview.

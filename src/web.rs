@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::{
     body::Bytes,
-    extract::{Path, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -589,26 +589,45 @@ async fn apple_key(State(app): State<App>, Json(input): Json<Value>) -> Api {
         .await?;
     Ok(Json(json!({"token":token})))
 }
-async fn apple_import(State(app): State<App>, h: HeaderMap, body: Bytes) -> Api {
+const APPLE_UPLOAD_MIB: usize = 32;
+async fn apple_import(State(app): State<App>, req: Request) -> Api {
     if app.preview {
         return Err(denied());
     }
-    let token = h
+    let token = req
+        .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .filter(|s| s.len() == 64)
         .ok_or_else(denied)?;
     let hash = hex::encode(Sha256::digest(token.as_bytes()));
+    // Authenticate before buffering large exports, then recheck before committing
+    // in case an admin replaced or revoked the token during the upload.
+    let expected = app.db.run(|c| delivery::get(c, "apple_key")).await?;
+    if expected.as_ref() != Some(&hash) {
+        return Err(denied());
+    }
+    let body = Bytes::from_request(req, &()).await.map_err(|err| {
+        if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Failure(err.status(), format!(
+                "Apple Health upload exceeds {APPLE_UPLOAD_MIB} MiB. Enable Batch Requests or shorten the date range in Health Auto Export."
+            ))
+        } else {
+            Failure(err.status(), "Could not read the Apple Health upload. Try again.".into())
+        }
+    })?;
     let tz = app.db.1;
+    let batch = tokio::task::spawn_blocking(move || crate::health::parse(&body, tz))
+        .await
+        .context("Could not process Apple Health upload.")??;
     let result = app
         .db
         .run(move |c| {
             if delivery::get(c, "apple_key")?.as_deref() != Some(hash.as_str()) {
                 return Ok(None);
             }
-            let input = serde_json::from_slice(&body).context("Expected a JSON body.")?;
-            Ok(Some(crate::health::import(c, tz, &input)?))
+            Ok(Some(batch.save(c)?))
         })
         .await?;
     Ok(Json(result.ok_or_else(denied)?))
@@ -745,7 +764,7 @@ pub fn router(app: App) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), guard));
     Router::new().merge(api)
         .route("/health/import",post(bridge))
-        .route("/health/auto-export",post(apple_import))
+        .route("/health/auto-export",post(apple_import).layer(DefaultBodyLimit::max(APPLE_UPLOAD_MIB * 1024 * 1024)))
         .route("/oauth/google/callback",get(||async{Html(include_str!("../web/index.html"))}))
         .route("/healthz",get(||async{"ok"}))
         .route("/version",get(||async{env!("CARGO_PKG_VERSION")}))
