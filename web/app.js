@@ -46,6 +46,7 @@ function toast(msg){
 function signedOut(){
   clearInterval(hourTimer);activeDayLayout=null;scrollToTime=null;
   calendarDay='';calendarFilter='all';
+  for(const folded of Object.values(foldedOrgs))folded.clear();
   calendarMode='day';calScope='';customRange=null;spaceQuery='';showArchived=false;
   clearTimeout(expiryTimer);range=null;categoryFilter='';
   seq++; data=null; page=null; selected.clear();tests.clear();

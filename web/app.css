@@ -283,6 +283,35 @@ nav a{padding-block:8px}
 .space-row:hover,.notices a:hover{background:#f7faf9}
 .space-row small,.space-post small,.assign-list small{display:block}
 .space-row>svg:last-child{color:var(--muted)}
+.org-tools,.org-line{display:flex;align-items:center;gap:4px}
+.org-tools{justify-content:space-between;border-bottom:1px solid var(--rule);padding:0 4px;min-height:40px}
+.org-all{color:var(--green);font-size:13px;padding:4px 8px;min-height:32px}
+.org-tree,.org-tree ul{list-style:none;margin:0;padding:0}
+.org-tree{--indent:32px;--stem:1px solid #ccd8d2;padding:4px 0 8px}
+.org-tree ul{margin-left:var(--indent)}
+.org-tree li{position:relative;min-width:196px}
+.org-line{position:relative;min-height:46px;border-radius:5px}
+.org-line:hover,.org-line:focus-within{background:#f3f8f6}
+.org-line a{min-width:0;flex:1;justify-content:start;gap:10px;padding:10px 0;overflow-wrap:anywhere}
+.org-line strong{font-weight:500;min-width:0}
+.org-tree>li>.org-line{min-height:54px}
+.org-tree>li>.org-line strong{font-size:16px;font-weight:650}
+.org-line.context strong{color:var(--muted);font-weight:400}
+.org-line small{color:#566760;background:#eef2f0;border-radius:4px;font-size:12px;padding:2px 6px;flex-shrink:0}
+.org-line .swatch{width:17px;height:17px}
+.org-line a:hover strong{color:var(--green);text-decoration:underline;text-underline-offset:3px}
+.org-line button,.org-leaf{width:36px;min-height:36px;flex-shrink:0;background:none}
+.org-line button:hover{color:var(--green);background:#e1eee8}
+.org-toggle[aria-expanded=true] svg{transform:rotate(90deg)}
+.org-tree ul>li:not(:last-child):before,.org-tree ul .org-line:before{content:"";position:absolute;left:calc(18px - var(--indent));top:0;border-left:var(--stem)}
+.org-tree ul>li:not(:last-child):before{bottom:0}
+.org-tree ul .org-line:before{height:50%;width:calc(var(--indent) - 16px);border-bottom:var(--stem);border-bottom-left-radius:5px}
+.org-tree ul .org-line:has(.org-leaf):before{width:calc(var(--indent) + 12px)}
+@media(max-width:720px){
+ .org-tree{--indent:22px}
+ .org-line a{gap:6px}
+ .org-line small{font-size:11px;padding:2px 4px}
+}
 .space-post a{justify-content:flex-start;color:var(--green)}
 .space-post p,.notices a>span:nth-child(2){white-space:pre-wrap}
 .space-post p{margin-top:6px}

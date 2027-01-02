@@ -1,6 +1,8 @@
 'use strict';
 
 let spaceMap=new Map(),spaceQuery='',showArchived=false;
+const foldedOrgs={active:new Set(),archived:new Set(),search:new Set()};
+const foldedBranches=()=>spaceQuery.trim()?foldedOrgs.search:showArchived?foldedOrgs.archived:foldedOrgs.active;
 const spaceIcon=s=>s.kind==='project'?'folder-kanban':'building-2';
 const spaceLink=s=>'#'+s.kind+'s/'+s.id;
 function lineage(id){
@@ -37,15 +39,70 @@ function spaceRow(s){
   return `<a class="space-row" href="${spaceLink(s)}">${swatch(s)}<div><strong>${esc(s.name)}</strong>
     <small>${parent?esc(parent.name):s.kind==='project'?'Personal':'Top-level organization'}${s.archived?' / Archived':''}</small></div>${icon('chevron-right')}</a>`;
 }
+// Keep the complete path to each match, even when a parent has a different
+// archive status. Build siblings in the alphabetical order supplied by LifeOS.
+function organizationTree(rows){
+  const included=new Set(),matches=new Set(rows.map(s=>s.id)),children=new Map();
+  for(const org of rows){
+    for(let s=org;s&&!included.has(s.id);s=spaceMap.get(s.parent))included.add(s.id);
+  }
+  for(const org of data.spaces){
+    if(!included.has(org.id))continue;
+    const parent=included.has(org.parent)?org.parent:null;
+    if(!children.has(parent))children.set(parent,[]);
+    children.get(parent).push(org);
+  }
+  const folded=foldedBranches();
+  const html=['<ul class="org-tree" aria-label="Organizations">'];
+  const pending=children.get(null).slice().reverse();
+  // Iterative traversal keeps deep organization chains off the call stack.
+  while(pending.length){
+    const org=pending.pop();
+    if(!org){html.push('</ul></li>');continue;}
+    const {id,archived}=org,name=esc(org.name),branch=children.get(id),open=!folded.has(id);
+    const label=(open?'Collapse ':'Expand ')+name;
+    const toggle=branch?`<button class="plain org-toggle" data-action="space:branch:${id}" aria-expanded="${open}" aria-controls="org-${id}" title="${label}" aria-label="${label}">${icon('chevron-right')}</button>`:'<span class="org-leaf"></span>';
+    const status=archived?'Archived':showArchived?'Active':'';
+    html.push(`<li><div class="org-line${matches.has(id)?'':' context'}">${toggle}
+      <a href="${spaceLink(org)}">${swatch(org)}<strong>${name}</strong>${status?'<small>'+status+'</small>':''}</a>
+      ${archived?'':btn('space:child:'+id,'plus','New organization under '+name,'plain')}</div>`);
+    if(branch){
+      html.push(`<ul id="org-${id}"${open?'':' hidden'}>`);
+      pending.push(null);
+      for(let i=branch.length-1;i>=0;i--)pending.push(branch[i]);
+    }else html.push('</li>');
+  }
+  html.push('</ul>');
+  const expandable=[...children.keys()].filter(id=>id!==null);
+  const controls=expandable.length?`<button class="plain org-all" data-action="space:branches">${expandable.some(id=>folded.has(id))?'Expand all':'Collapse all'}</button>`:'';
+  return `<div class="org-tools"><small>${rows.length} ${rows.length===1?'organization':'organizations'}</small>${controls}</div><div class="scroll">${html.join('')}</div>`;
+}
+function toggleOrganizations(id){
+  const folded=foldedBranches(),all=$('.org-all');
+  const buttons=document.querySelectorAll('.org-toggle');
+  const collapse=id?!folded.has(id):!$('.org-toggle[aria-expanded=false]');
+  for(const b of buttons){
+    const key=Number(b.dataset.action.split(':')[2]);
+    if(id&&key!==id)continue;
+    if(collapse)folded.add(key);else folded.delete(key);
+    b.setAttribute('aria-expanded',String(!collapse));
+    b.title=(collapse?'Expand ':'Collapse ')+spaceMap.get(key).name;
+    b.setAttribute('aria-label',b.title);
+    document.getElementById(b.getAttribute('aria-controls')).hidden=collapse;
+  }
+  all.textContent=$('.org-toggle[aria-expanded=false]')?'Expand all':'Collapse all';
+}
 function spacesView(){
   const project=page==='projects',kind=project?'project':'organization';
   const s=spaceMap.get(Number(location.hash.split('/')[1]));
   if(s?.kind===kind)return spaceDetail(s);
   const rows=data.spaces.filter(s=>s.kind===kind&&!!s.archived===showArchived&&s.name.toLowerCase().includes(spaceQuery.toLowerCase().trim()));
+  const list=!rows.length?empty(spaceIcon({kind}),spaceQuery?'No matches':'No '+(showArchived?'archived ':'')+page):
+    project?rows.map(spaceRow).join(''):organizationTree(rows);
   return title(pages[page][0],btn('space:new:'+kind,'plus','New '+kind,'primary'))+
     `<div class="space-bar"><div class="segments">${['Active','Archived'].map((text,i)=>`<button data-action="space:status:${i}" aria-pressed="${showArchived===!!i}">${text}</button>`).join('')}</div>
     <input value="${esc(spaceQuery)}" type="search" id="space-search" aria-label="Search ${page}" placeholder="Search ${page}"></div>
-    <div class="space-list">${rows.map(spaceRow).join('')||empty(project?'folder-kanban':'building-2',spaceQuery?'No matches':'No '+(showArchived?'archived ':'')+page)}</div>`;
+    <div class="space-list">${list}</div>`;
 }
 function spaceDetail(s){
   const active=!s.archived,org=s.kind==='organization',admin=data.role==='admin',id=s.id;
@@ -99,6 +156,7 @@ function spaceEditor(kind,s,parent){
     <div class="color-fields"><label>Color<input type="color" value="${color}" name="picker"></label>${field('Hex','color','text',color,'required pattern="#[a-fA-F0-9]{6}" maxlength="7"')}</div>`,
     'Save '+kind,async p=>{
       const r=await api('spaces',{action:'save',kind,id:s?.id,name:p.name,color:p.color,parent:+p.parent});
+      if(!project)for(const ancestor of lineage(+p.parent))foldedOrgs.active.delete(ancestor.id);
       showArchived=false;spaceQuery='';
       return '#'+kind+'s/'+r.id;
     });
@@ -118,7 +176,8 @@ function postEditor(id,announcement,p){
 async function spaceAction(action){
   const [,command,key]=action.split(':'),id=Number(key),s=spaceMap.get(id);
   try{
-    if(command==='status'){showArchived=!!id;return render();}
+    if(command==='status'){showArchived=!!id;foldedOrgs.search.clear();return render();}
+    if(command==='branch'||command==='branches')return toggleOrganizations(command==='branch'?id:null);
     if(command==='new')return spaceEditor(key);
     if(command==='edit')return spaceEditor(s.kind,s);
     if(command==='child'||command==='project')return spaceEditor(command==='project'?'project':'organization',null,id);
@@ -150,6 +209,7 @@ async function spaceAction(action){
 document.addEventListener('input',e=>{
   if(e.target.id!=='space-search')return;
   spaceQuery=e.target.value;
+  foldedOrgs.search.clear();
   const cursor=e.target.selectionStart;render();
   $('#space-search').focus();$('#space-search').setSelectionRange(cursor,cursor);
 });

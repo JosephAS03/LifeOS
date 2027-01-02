@@ -36,6 +36,8 @@ Open **Switch account** below your name. By default a switch requires the destin
 
 ## Projects and organizations
 
+**Organizations** shows a hierarchy. Expand or collapse a branch with the chevron, select a name to open it, or use the plus beside an active organization to add a child. Search reveals matching organizations and their parents. Active and Archived views keep parent paths visible for context; only matches count toward the total.
+
 Both roles can create, rename, recolor, move and archive projects and organizations. Only admin can **Reactivate** under **Archived**. Organizations can own suborganizations and projects. Leave a project personal to give it no owner. There is no configured object or nesting limit. Archiving removes an item from new assignment choices without deleting its history, cancelling schedules or archiving its children.
 
 Open a project or organization to assign visible tasks, create events, post announcements and add resources. Documents and links are web URLs only; LifeOS hosts no files. The latest announcements appear on Today. Both roles can assign items; recurring task rules are still managed by admin. Assigning a recurring rule updates matching live tasks and new occurrences. Each item can belong to one project or directly to an organization. Projects also count toward their owning organization and its ancestors.
