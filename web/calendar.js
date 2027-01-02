@@ -16,7 +16,7 @@ function shiftDay(day,n){
   const d=dayDate(day);d.setUTCDate(d.getUTCDate()+n);return dateKey(d);
 }
 function julian(day){
-  return String(1+Math.round((dayDate(day)-dayDate(day.slice(0,4)+'-01-01'))/86400000)).padStart(3,'0');
+  return day.slice(2,4)+String(1+Math.round((dayDate(day)-dayDate(day.slice(0,4)+'-01-01'))/86400000)).padStart(3,'0');
 }
 function calendarBounds(){
   const mode=calendarMode==='summary'?summaryPeriod:calendarMode;
@@ -34,7 +34,7 @@ function calendarBounds(){
 }
 function calendarHeading(){
   const {from,to}=calendarBounds(),mode=calendarMode==='summary'?summaryPeriod:calendarMode;
-  if(mode==='day')return dayLabel(calendarDay,{month:'short',day:'numeric',year:'numeric'})+' / J'+julian(calendarDay);
+  if(mode==='day')return dayLabel(calendarDay,{month:'short',day:'numeric',year:'numeric'})+' / '+julian(calendarDay);
   if(mode==='month')return dayLabel(from,{month:'long',year:'numeric'});
   if(mode==='quarter')return 'Q'+(Math.floor(dayDate(from).getUTCMonth()/3)+1)+' '+from.slice(0,4);
   if(mode==='year')return from.slice(0,4);
@@ -77,28 +77,28 @@ function calendarView(){
 function calendarSchedule(){
   const days=dayItems(),{from,to}=calendarBounds(),rows=days.get(calendarDay)||[];
   const agenda=(day,entries,compact=false)=>`<section class="agenda">
-    <h2>${dayLabel(day,{weekday:'long',month:'short',day:'numeric'})}<small>J${julian(day)}</small></h2>
+    <h2>${dayLabel(day,{weekday:'long',month:'short',day:'numeric'})}<small>${julian(day)}</small></h2>
     <small>${esc(data.zone)} / ${entries.length} ${entries.length===1?'item':'items'}</small>
     ${entries.map(t=>agendaItem(t,day)).join('')||(compact?'<p class="muted">Nothing scheduled</p>':empty('calendar-days','Nothing scheduled'))}</section>`;
   if(calendarMode==='week')return '<div class="week-agenda">'+Array.from({length:7},(_,i)=>{
     const day=shiftDay(from,i);
-    return `<div class="week-line"><button data-date="${day}" class="week-date ${day===data.today?'today':''}">${dayLabel(day,{weekday:'short',month:'short',day:'numeric'})}<small>J${julian(day)}</small></button>
+    return `<div class="week-line"><button data-date="${day}" class="week-date ${day===data.today?'today':''}">${dayLabel(day,{weekday:'short',month:'short',day:'numeric'})}<small>${julian(day)}</small></button>
       <div>${(days.get(day)||[]).map(t=>agendaItem(t,day)).join('')||'<small>Nothing scheduled</small>'}</div></div>`;
   }).join('')+'</div>';
   if(calendarMode==='day'){
     const week=shiftDay(calendarDay,-dayDate(calendarDay).getUTCDay());
     return `<div class="week-strip">${Array.from({length:7},(_,i)=>{
       const key=shiftDay(week,i);
-      return `<button data-date="${key}" aria-pressed="${key===calendarDay}" class="${key===data.today?'today':''}">${dayLabel(key,{weekday:'short'})}<strong>${dayDate(key).getUTCDate()}</strong><small>J${julian(key)}</small></button>`;
+      return `<button data-date="${key}" aria-pressed="${key===calendarDay}" class="${key===data.today?'today':''}">${dayLabel(key,{weekday:'short'})}<strong>${dayDate(key).getUTCDate()}</strong><small>${julian(key)}</small></button>`;
     }).join('')}</div>${agenda(calendarDay,rows)}`;
   }
   const cells=Array.from({length:dayDate(from).getUTCDay()},()=>'<div class="off"></div>');
   for(let day=from;day<=to;day=shiftDay(day,1)){
     const entries=days.get(day)||[];
     const kinds=[...new Set(entries.map(r=>'type-'+r.kind))];
-    cells.push(`<button data-date="${day}" aria-label="${dayLabel(day,{month:'long',day:'numeric'})}, J${julian(day)}, ${entries.length} items"
+    cells.push(`<button data-date="${day}" aria-label="${dayLabel(day,{month:'long',day:'numeric'})}, ${julian(day)}, ${entries.length} items"
         aria-pressed="${day===calendarDay}" class="day ${day===data.today?'today':''}">
-        <span class="date-pair"><b>${dayDate(day).getUTCDate()}</b><em>J${julian(day)}</em></span><span class="dots">${kinds.map(k=>'<i class="'+k+'"></i>').join('')}</span>
+        <span class="date-pair"><b>${dayDate(day).getUTCDate()}</b><em>${julian(day)}</em></span><span class="dots">${kinds.map(k=>'<i class="'+k+'"></i>').join('')}</span>
         ${entries.slice(0,2).map(r=>`<span class="entry type-${r.kind}">${spaceMap.has(r.space_id)?swatch(spaceMap.get(r.space_id)):''}${esc(r.title)}</span>`).join('')}
         ${entries.length>2?'<small>+'+(entries.length-2)+' more</small>':''}</button>`);
   }

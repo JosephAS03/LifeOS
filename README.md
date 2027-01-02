@@ -42,7 +42,7 @@ Open a project or organization to assign visible tasks, create events, post anno
 
 ## Calendar
 
-**Day** is the default. Day, Week and Month show the Julian day of year (J001 to J365, or J366 in a leap year). Weeks start on Sunday. **Summary** supports calendar months, quarters, years and custom inclusive dates up to ten years. Select a project or organization to filter a schedule or report.
+**Day** is the default. Day, Week and Month show five-digit Julian dates (YYJJJ): two digits for the year and three for the day of year, e.g. 27001 for January 1, 2027 or 24366 for December 31, 2024. Weeks start on Sunday. **Summary** supports calendar months, quarters, years and custom inclusive dates up to ten years. Select a project or organization to filter a schedule or report.
 
 Reports count each overlapping event once and clip timed hours to the date range. All-day events have separate counts. Tasks done compares completion to dated task records, including expired records but excluding overrides. Planned tasks are future recurring previews. Repeating reminders have history from version 1.0.7 onward. Organization rows include descendants using current ownership, so do not sum parent and child rows. Overall totals count items only once. Google event assignments are stored in LifeOS, not sent to Google.
 

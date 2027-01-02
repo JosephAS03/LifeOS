@@ -147,7 +147,7 @@ function dashboard(){
   const h=new Date().getHours(), list=visible(), queue=focus(),done=list.filter(t=>t.completed).length;
   const mood=data.moods[0],reminder=data.reminders.find(r=>r.frequency||!r.sent);
   return `<div class="welcome">
-      <p>${icon('calendar-days')}${dayLabel(data.today,{weekday:'long',month:'long',day:'numeric'})} / J${julian(data.today)}</p>
+      <p>${icon('calendar-days')}${dayLabel(data.today,{weekday:'long',month:'long',day:'numeric'})} / ${julian(data.today)}</p>
       <h1>Good ${h<12?'morning':h<18?'afternoon':'evening'}, ${esc(data.role==='admin'?'admin':data.user_name||data.role)}</h1>
       <div>${done} of ${list.length} tasks complete</div>
       <progress value="${done}" max="${list.length||1}"></progress>
