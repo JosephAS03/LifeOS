@@ -75,6 +75,7 @@ function calendarView(){
     ${summary?calendarReport():calendarSchedule()}`;
 }
 function calendarSchedule(){
+  if(calendarMode==='day'&&data.calendar.day!==calendarDay)return '<p role="status">Loading schedule...</p>';
   const days=dayItems(),{from,to}=calendarBounds(),rows=days.get(calendarDay)||[];
   const agenda=(day,entries,compact=false)=>`<section class="agenda">
     <h2>${dayLabel(day,{weekday:'long',month:'short',day:'numeric'})}<small>${julian(day)}</small></h2>
@@ -90,7 +91,7 @@ function calendarSchedule(){
     return `<div class="week-strip">${Array.from({length:7},(_,i)=>{
       const key=shiftDay(week,i);
       return `<button data-date="${key}" aria-pressed="${key===calendarDay}" class="${key===data.today?'today':''}">${dayLabel(key,{weekday:'short'})}<strong>${dayDate(key).getUTCDate()}</strong><small>${julian(key)}</small></button>`;
-    }).join('')}</div>${agenda(calendarDay,rows)}`;
+    }).join('')}</div>${hourlyView(rows)}`;
   }
   const cells=Array.from({length:dayDate(from).getUTCDay()},()=>'<div class="off"></div>');
   for(let day=from;day<=to;day=shiftDay(day,1)){
@@ -105,6 +106,126 @@ function calendarSchedule(){
   while(cells.length%7)cells.push('<div class="off"></div>');
   return `<div class="calendar-body"><div class="month-grid">${['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(day=>'<strong>'+day+'</strong>').join('')}${cells.join('')}</div>${agenda(calendarDay,rows)}</div>`;
 }
+
+// Use elapsed time from local midnight, including 23- and 25-hour days.
+const hourPixels=76;
+const clockLabel=ts=>new Date(ts*1000).toLocaleTimeString('en-US',{timeZone:data.zone,hour:'numeric',minute:'2-digit'});
+let hourTimer,scrollToTime=null;
+let activeDayLayout;
+function hourSlots(bounds){
+  const [start,end]=bounds,slots=[];
+  for(let ts=start;ts<end;ts+=3600){
+    const label=clockLabel(ts).replace(':00 ',' ');
+    slots.push({ts,label});
+  }
+  for(const slot of slots){
+    if(slots.some(other=>other!==slot&&other.label===slot.label)){
+      for(const other of slots.filter(x=>x.label===slot.label)){
+        const zone=new Intl.DateTimeFormat('en-US',{timeZone:data.zone,timeZoneName:'short'}).formatToParts(new Date(other.ts*1000)).find(p=>p.type==='timeZoneName');
+        other.label+=' '+zone.value;
+      }
+    }
+  }
+  return slots;
+}
+// Partition intersecting intervals into columns. A separate group can reuse
+// the entire timeline width once every event in the previous group ends.
+function timedLayout(rows,[start,end]){
+  const gridHeight=(end-start)/3600*hourPixels;
+  const blocks=rows.filter(t=>!t.all_day&&t.due<end&&(t.finish||t.due+1)>start).map(item=>{
+    const top=Math.min(gridHeight-28,Math.max(0,(item.due-start)/3600*hourPixels));
+    const bottom=item.finish?(Math.min(item.finish,end)-start)/3600*hourPixels:top+28;
+    return {item,top,bottom:Math.max(top+28,bottom)};
+  }).sort((a,b)=>a.top-b.top||b.bottom-a.bottom);
+  let lanes=[],last=0,group;
+  for(const block of blocks){
+    if(!group||last<=block.top){group={columns:0};lanes=[];}
+    const free=lanes.findIndex(end=>end<=block.top);
+    block.lane=free<0?lanes.length:free;
+    lanes[block.lane]=block.bottom;
+    group.columns=lanes.length;
+    block.group=group;
+    last=Math.max(last,block.bottom);
+  }
+  return blocks;
+}
+function scheduleBlock(item,compact=false){
+  const space=spaceMap.get(item.space_id);
+  const task=item.kind==='task'&&data.tasks.find(t=>t.id===item.id&&isVisible(t));
+  const timed=!item.all_day;
+  const time=timed?clockLabel(item.due)+(item.finish?' to '+clockLabel(item.finish):''):'All day';
+  const info=[time,space?.name,item.location].filter(Boolean).join(' / ');
+  const label=esc([itemTypes[item.kind],item.title,info].join(' / '));
+  const action=task?`data-check="${task.id}" role="checkbox" aria-checked="${!!task.completed}"`:
+    `data-action="cal-${item.finish&&!item.readonly?'edit':'detail'}:${item.index}"`;
+  const symbol=task?(task.completed?'circle-check':'circle-dashed'):item.kind==='reminder'?'bell':item.kind==='task'?'repeat-2':'calendar-days';
+  return `<button class="time-block type-${item.kind} ${compact?'compact':''}" ${action} aria-label="${label}" title="${label}" data-block="${item.index}">
+    ${icon(symbol)}<span><strong>${esc(item.title)}</strong><small>${esc(info)}</small></span></button>`;
+}
+function hourlyView(rows){
+  const bounds=data.calendar.bounds,slots=hourSlots(bounds);
+  const all=rows.filter(t=>t.all_day);
+  const blocks=timedLayout(rows,bounds);
+  activeDayLayout={blocks,byIndex:new Map(rows.map(t=>[t.index,t]))};
+  return `<section class="hourly">
+    <div class="hour-top"><small>${esc(data.zone)}</small><span>${rows.length} ${rows.length===1?'item':'items'}</span>
+    ${calendarDay===data.today?btn('cal-now','clock','Now'):''}</div>
+    ${all.length?`<div class="all-day"><small>All day</small><div>${all.map(t=>scheduleBlock(t,true)).join('')}</div></div>`:''}
+    <div class="hour-scroll" data-day="${calendarDay}" tabindex="0" aria-label="Hourly calendar">
+      <div class="hour-grid">
+        ${slots.map(({ts,label})=>`<div class="hour-row"><time>${esc(label)}</time><button class="hour-slot" data-action="cal-slot:${ts}" aria-label="Add event at ${esc(label)}" title="Add event at ${esc(label)}"></button></div>`).join('')}
+        <div class="hour-lanes">${blocks.map(b=>scheduleBlock(b.item,b.bottom-b.top<52)).join('')}</div>
+        <div class="now-marker" hidden></div>
+      </div>
+    </div></section>`;
+}
+function positionHours(previous){
+  clearInterval(hourTimer);
+  const pane=$('.hour-scroll');
+  if(!pane){activeDayLayout=null;return;}
+  const [start,end]=data.calendar.bounds;
+  const grid=pane.querySelector('.hour-grid');
+  grid.style.setProperty('--hour-height',hourPixels+'px');
+  grid.style.height=(end-start)/3600*hourPixels+'px';
+  const {blocks:layout,byIndex}=activeDayLayout;
+  const columnCount=Math.max(1,...layout.map(b=>b.group.columns));
+  grid.style.minWidth=(60+columnCount*84)+'px';
+  for(const block of document.querySelectorAll('.time-block')){
+    const space=spaceMap.get(byIndex.get(+block.dataset.block)?.space_id);
+    if(space)block.style.setProperty('--accent',space.color);
+  }
+  for(const [i,el] of [...grid.querySelectorAll('.time-block')].entries()){
+    const b=layout[i];
+    if(!b)continue;
+    el.style.top=b.top+'px';
+    el.style.height=(b.bottom-b.top-2)+'px';
+    el.style.left=(100*b.lane/b.group.columns)+'%';
+    el.style.width='calc('+(100/b.group.columns)+'% - 4px)';
+  }
+  const marker=grid.querySelector('.now-marker');
+  function mark(){
+    const current=now();
+    marker.hidden=current<start||current>=end;
+    if(!marker.hidden)marker.style.top=(current-start)/3600*hourPixels+'px';
+  }
+  mark();hourTimer=setInterval(mark,30000);
+  if(previous?.day===calendarDay&&scrollToTime==null){
+    pane.scrollTop=previous.top;pane.scrollLeft=previous.left;
+  }else{
+    const initial=scrollToTime??(layout.length?start+layout[0].top/hourPixels*3600:calendarDay===data.today?now():start+9*3600);
+    pane.scrollTop=Math.max(0,(initial-start)/3600*hourPixels-hourPixels);
+  }
+  scrollToTime=null;
+}
+function calendarDetail(item){
+  const form=$('#editor');
+  form.innerHTML=`<div class="heading"><h2>${itemTypes[item.kind]}</h2>${btn('close','x','Close','plain')}</div>
+    <div class="time-detail"><strong>${esc(item.title)}</strong>
+    <time>${esc(stamp(item.due,{timeZone:data.zone,dateStyle:'medium',timeStyle:'short'}))}</time>
+    ${item.location?'<p>'+esc(item.location)+'</p>':''}${spaceTag(item.space_id)}${item.category?'<small>'+esc(item.category)+'</small>':''}</div>`;
+  form.onsubmit=e=>e.preventDefault();$('dialog').showModal();
+}
+
 function calendarReport(){
   const projects=new Map(),orgs=new Map(),all=new Map();
   function add(map,id,row){
@@ -170,6 +291,9 @@ function agendaItem(item,day){
        aria-label="${esc(task.title)}" aria-checked="${!!task.completed}">${icon(task.completed?'circle-check':'circle-dashed')}</button>`:''}</div>`;
 }
 async function calendarAction(action){
+  if(action==='cal-now'){scrollToTime=now();return render();}
+  if(action.startsWith('cal-slot:'))return eventEditor(null,Number(calScope)||null,Number(action.split(':')[1]));
+  if(action.startsWith('cal-detail:'))return calendarDetail(data.calendar.items[Number(action.split(':')[1])]);
   if(action==='cal-new')return eventEditor(null,Number(calScope)||null);
   if(action.startsWith('cal-edit:'))return eventEditor(data.calendar.items[Number(action.split(':')[1])]);
   if(action.startsWith('cal-mode:'))calendarMode=action.split(':')[1];
@@ -177,7 +301,7 @@ async function calendarAction(action){
     summaryPeriod=action.split(':')[1];
     if(summaryPeriod==='custom')customRange||={from:calendarDay.slice(0,7)+'-01',to:calendarDay};
   }
-  if(action==='cal-today')calendarDay=data.today;
+  if(action==='cal-today'){calendarDay=data.today;if(calendarMode==='day')scrollToTime=now();}
   if(action==='cal-prev'||action==='cal-next'){
     const dir=action==='cal-next'?1:-1,mode=calendarMode==='summary'?summaryPeriod:calendarMode;
     const d=dayDate(calendarBounds().from);
@@ -188,9 +312,10 @@ async function calendarAction(action){
   }
   try{await refresh();}catch(e){toast(e.message);}
 }
-function eventEditor(item,spaceId){
+function eventEditor(item,spaceId,slot){
   const form=$('#editor'),all=!!item?.all_day;
-  const when=(key,hour)=>item?eventTime(item[key]-(all&&key==='finish'?1:0)).slice(0,all?10:16):calendarDay+'T'+hour;
+  const when=(key,hour)=>item?eventTime(item[key]-(all&&key==='finish'?1:0)).slice(0,all?10:16):
+    slot!=null?eventTime(slot+(key==='finish'?3600:0)):calendarDay+'T'+hour;
   const destination=item?item.kind:'event';
   form.innerHTML=`<div class="heading"><h2>${item?'Edit':'Add'} event</h2>${btn('close','x','Close','plain')}</div>
     ${field('Title','title','text',item?.title||'','required maxlength="240"')}
@@ -206,6 +331,9 @@ function eventEditor(item,spaceId){
   const fields=form.elements,save=form.querySelector('.primary'),err=form.querySelector('[role=alert]');
   if(fields.destination)fields.destination.onchange=()=>save.textContent=fields.destination.value==='google'?'Save to Google':'Save event';
   fields.all_day.onchange=()=>{
+    if(fields.all_day.checked&&fields.finish.value.endsWith('T00:00')&&fields.finish.value>fields.start.value){
+      fields.finish.value=shiftDay(fields.finish.value.slice(0,10),-1)+'T00:00';
+    }
     for(const [key,time] of [['start','09:00'],['finish','10:00']]){
       const field=fields[key],date=field.value.slice(0,10);
       field.type=fields.all_day.checked?'date':'datetime-local';
@@ -216,6 +344,10 @@ function eventEditor(item,spaceId){
     const input=Object.fromEntries(new FormData(form));
     const google=(input.destination||destination)==='google';
     input.all_day=fields.all_day.checked;
+    if(!input.all_day){
+      if(slot!=null){input.start_at=slot;input.finish_at=slot+3600;}
+      if(item){input.start_at=item.due;input.finish_at=item.finish;}
+    }
     if(input.space_id && (item||input.space_id!=='0'))input.space_id=Number(input.space_id);else delete input.space_id;
     if(item){input.id=item.id;input.etag=item.etag;}
     save.disabled=true;err.hidden=true;
@@ -223,6 +355,7 @@ function eventEditor(item,spaceId){
       if(remove)await api('calendar/remove',{id:Number(item.id)});
       else await api('calendar/'+(google?'google':'save'),input);
       if(!remove)calendarDay=input.start.slice(0,10);
+      if(!remove&&slot!=null&&input.start===eventTime(slot))scrollToTime=slot;
       if(!remove&&!calMatches(input.space_id??item?.space_id))calScope='';
       calendarFilter='all';$('dialog').close();
       if(page!=='calendar'){calendarMode='day';calScope='';location.hash='#calendar';}

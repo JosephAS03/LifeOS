@@ -46,7 +46,9 @@ Open a project or organization to assign visible tasks, create events, post anno
 
 Reports count each overlapping event once and clip timed hours to the date range. All-day events have separate counts. Tasks done compares completion to dated task records, including expired records but excluding overrides. Planned tasks are future recurring previews. Repeating reminders have history from version 1.0.7 onward. Organization rows include descendants using current ownership, so do not sum parent and child rows. Overall totals count items only once. Google event assignments are stored in LifeOS, not sent to Google.
 
-Both roles can add, edit and delete local events. Select a day for the agenda. Times use `LIFE_OS_TIMEZONE`; all-day end dates are inclusive. The calendar also shows dated checklist items, upcoming recurring tasks and reminders. Future occurrences are previews, not extra copies. Expired and overridden tasks stay off the calendar.
+**Day** shows an hourly timeline in `LIFE_OS_TIMEZONE`. Click an empty hour to start a one-hour event, select an event to edit it, or check off a live task in place. All-day events stay above the grid, overlapping items appear side by side, and overnight events continue on the next day. **Now** jumps to the current time on today's schedule.
+
+Both roles can add, edit and delete local events. All-day end dates are inclusive. The calendar also shows dated checklist items, upcoming recurring tasks and reminders. Future occurrences are previews, not extra copies. Expired and overridden tasks stay off the calendar.
 
 ### Google Calendar
 

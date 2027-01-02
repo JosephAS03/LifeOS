@@ -500,6 +500,29 @@ async fn decay_and_calendar_summary() -> Result<()> {
         .await
 }
 
+#[test]
+fn hourly_calendar_handles_short_and_repeated_days() -> Result<()> {
+    let tz = chrono_tz::America::New_York;
+    let day = |date| calendar::range(&json!({"from":date,"to":date}), tz);
+    let [start, end] = day("2027-03-14")?;
+    assert_eq!(end - start, 23 * 3600);
+    let gap: calendar::Event = serde_json::from_value(json!({
+        "title":"Gap","start":"2027-03-14T02:00","finish":"2027-03-14T03:00"
+    }))?;
+    assert!(gap.times(tz).is_err());
+    let [start, end] = day("2027-11-07")?;
+    assert_eq!(end - start, 25 * 3600);
+    let mut event: calendar::Event = serde_json::from_value(json!({
+        "title":"First hour","start":"2027-11-07T01:00","finish":"2027-11-07T01:00",
+        "finish_at":start+7200
+    }))?;
+    assert_eq!(event.times(tz)?, [start + 3600, start + 7200]);
+    event.start_at = Some(start + 7200);
+    event.finish = "2027-11-07T02:00".into();
+    assert_eq!(event.times(tz)?, [start + 7200, start + 10800]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn calendar_for_both_roles() -> Result<()> {
     let mut state = app();

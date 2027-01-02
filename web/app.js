@@ -44,6 +44,7 @@ function toast(msg){
   clearTimeout(timer); timer=setTimeout(()=>o.hidden=true,5000);
 }
 function signedOut(){
+  clearInterval(hourTimer);activeDayLayout=null;scrollToTime=null;
   calendarDay='';calendarFilter='all';
   calendarMode='day';calScope='';customRange=null;spaceQuery='';showArchived=false;
   clearTimeout(expiryTimer);range=null;categoryFilter='';
@@ -110,6 +111,7 @@ async function refresh(){
     calendarDay ||= next.today;
     next.calendar=await api('calendar/range',{...calendarBounds(),summary:calendarMode==='summary'});
     if(id!==seq||view!==nav())return;
+    if(calendarMode==='day')next.calendar.day=calendarDay;
     if(!next.google_connected&&calendarFilter==='google')calendarFilter='all';
   }
   if(page!==view){
@@ -513,7 +515,10 @@ function render(){
   $('#status').innerHTML=admin?`<a href="#settings">${g.available?'Update available':'v'+esc(g.installed)} ${icon('settings-2')}</a>`:'';
   document.title=pages[section][0]+' | LifeOS';
   const offset=$('.scroll')?.scrollLeft || 0;
+  const pane=$('.hour-scroll');
+  const previous=pane&&{day:pane.dataset.day,top:pane.scrollTop,left:pane.scrollLeft};
   $('main').innerHTML=({today:dashboard,tasks:checklist,calendar:calendarView,projects:spacesView,organizations:spacesView,override:overrideView,'task-summary':taskSummary,settings:system,timeline:()=>title('Timeline')+activity(data.timeline)})[page]?.()??table();
+  positionHours(previous);
   for(const box of document.querySelectorAll('[data-pick]')){
     const scope=box.closest('section')||$('main');
     box.indeterminate=!box.checked&&!!scope.querySelector('[data-key]:checked');

@@ -15,6 +15,8 @@ pub struct Event {
     pub location: String,
     pub start: String,
     pub finish: String,
+    pub start_at: Option<i64>,
+    pub finish_at: Option<i64>,
     #[serde(default)]
     pub all_day: bool,
     pub etag: Option<String>,
@@ -23,7 +25,7 @@ impl Event {
     pub fn times(&self, tz: Tz) -> Result<[i64; 2]> {
         db::text(&self.title, 240)?;
         ensure!(self.location.chars().count() <= 300, "Location is too long");
-        let parse = |s: &str| -> Result<i64> {
+        let parse = |s: &str, hint: Option<i64>| -> Result<i64> {
             let local = if self.all_day {
                 s.parse::<NaiveDate>()
                     .context("Invalid date")?
@@ -32,13 +34,20 @@ impl Event {
             } else {
                 NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").context("Invalid event time")?
             };
-            Ok(tz
-                .from_local_datetime(&local)
+            let time = tz.from_local_datetime(&local);
+            // A local time can mean two different instants during fall-back.
+            // Accept a hint only if it identifies the later valid instant.
+            if let chrono::LocalResult::Ambiguous(_, later) = time {
+                if !self.all_day && hint == Some(later.timestamp()) {
+                    return Ok(later.timestamp());
+                }
+            }
+            Ok(time
                 .earliest()
                 .context("This time does not exist in your time zone")?
                 .timestamp())
         };
-        let start = parse(&self.start)?;
+        let start = parse(&self.start, self.start_at)?;
         let end = if self.all_day {
             let last = self
                 .finish
@@ -46,7 +55,7 @@ impl Event {
                 .context("Invalid end date")?;
             db::date_bounds(last, last, tz)?[1]
         } else {
-            parse(&self.finish)?
+            parse(&self.finish, self.finish_at)?
         };
         ensure!(
             start < end && start >= 0 && end <= 32503680000,

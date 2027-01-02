@@ -821,7 +821,9 @@ async fn calendar_month(State(app): State<App>, Json(input): Json<Value>) -> Api
             json!({"rows":crate::calendar::summarize(&items,&counts,bounds),"warning":warning}),
         ));
     }
-    Ok(Json(json!({"items":items,"warning":warning})))
+    Ok(Json(
+        json!({"items":items,"warning":warning,"bounds":bounds}),
+    ))
 }
 async fn local_event(State(app): State<App>, Json(input): Json<crate::calendar::Event>) -> Api {
     let tz = app.db.1;
