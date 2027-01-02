@@ -12,6 +12,7 @@ pub struct Edit {
     pub ids: Vec<i64>,
     pub titles: Vec<String>,
     pub category: Option<String>,
+    pub space_id: Option<i64>,
     pub due: Option<i64>,
     pub decay: Option<f64>,
     pub frequency: Option<String>,
@@ -26,7 +27,7 @@ pub fn list(c: &Connection, managed: bool) -> Result<Value> {
         c,
         &format!(
             "SELECT json_object('id',id,'title',title,'category',category,'due',due,
-        'decay',decay,'expires',expires,'completed',completed,
+        'decay',decay,'expires',expires,'completed',completed,'space_id',space_id,
         'skipped',skipped,'visible',hidden=0 AND skipped=0 AND (expires IS NULL OR expires>unixepoch()))
         FROM {table} ORDER BY due IS NULL,due,id"
         ),
@@ -75,7 +76,7 @@ pub fn project(
     include_skipped: bool,
 ) -> Result<()> {
     let mut rules = c.prepare(
-        "SELECT id,title,category,due,frequency,every,ends,decay FROM rules
+        "SELECT id,title,category,due,frequency,every,ends,decay,space_id FROM rules
         WHERE active=1 AND due<? AND (ends IS NULL OR ends>=?)",
     )?;
     let mut cursor = rules.query([until, from])?;
@@ -92,6 +93,7 @@ pub fn project(
         let every = r.get::<_, u32>(5)?;
         let ends = r.get::<_, Option<i64>>(6)?;
         let decay = r.get::<_, f64>(7)?;
+        let space_id = r.get::<_, Option<i64>>(8)?;
         ensure!((1..=365).contains(&every), "Invalid schedule interval");
         if frequency == "hourly" && due < from {
             let step = i64::from(every) * 3600;
@@ -108,7 +110,7 @@ pub fn project(
                     && (include_skipped
                         || (skipped == 0 && expires.is_none_or(|ts| ts > crate::db::now())))
                 {
-                    items.push(json!({"kind":"task","key":key,"title":title,"category":category,"due":due,"skipped":skipped,"expires":expires}));
+                    items.push(json!({"kind":"task","key":key,"title":title,"category":category,"due":due,"skipped":skipped,"expires":expires,"space_id":space_id}));
                 }
             }
             due = advance(due, &frequency, every, tz)?;
@@ -165,7 +167,7 @@ pub fn rules(c: &Connection) -> Result<Value> {
     rows(
         c,
         "SELECT json_object('id',id,'title',title,'category',category,'due',due,
-        'decay',decay,'frequency',frequency,'every',every,'lead',lead,'active',active,'ends',ends)
+        'decay',decay,'frequency',frequency,'every',every,'lead',lead,'active',active,'ends',ends,'space_id',space_id)
         FROM rules ORDER BY due,id",
         [],
     )
@@ -201,6 +203,7 @@ pub fn edit(c: &Connection, recurring: bool, action: &str, mut e: Edit) -> Resul
             "Invalid frequency"
         );
     }
+    let space = crate::spaces::target(c, e.space_id)?;
     if action == "create" {
         ensure!(!e.titles.is_empty(), "Add a title");
         let mut ids = vec![];
@@ -209,13 +212,13 @@ pub fn edit(c: &Connection, recurring: bool, action: &str, mut e: Edit) -> Resul
             let title = text(title, 240)?;
             let decay = e.decay.unwrap_or(12.0);
             if recurring {
-                c.execute("INSERT INTO rules(title,category,due,decay,frequency,every,lead) VALUES(?,?,?,?,?,?,?)",
+                c.execute("INSERT INTO rules(title,category,due,decay,frequency,every,lead,space_id) VALUES(?,?,?,?,?,?,?,?)",
                     params![title,cat,e.due.context("First due date required")?,decay,
-                    e.frequency.as_deref().unwrap_or("daily"),e.every.unwrap_or(1),e.lead.unwrap_or(4.0)])?;
+                    e.frequency.as_deref().unwrap_or("daily"),e.every.unwrap_or(1),e.lead.unwrap_or(4.0),space])?;
             } else {
                 c.execute(
-                    "INSERT INTO tasks(title,category,due,decay) VALUES(?,?,?,?)",
-                    params![title, cat, e.due, decay],
+                    "INSERT INTO tasks(title,category,due,decay,space_id) VALUES(?,?,?,?,?)",
+                    params![title, cat, e.due, decay, space],
                 )?;
             }
             ids.push(c.last_insert_rowid());
@@ -250,12 +253,24 @@ pub fn edit(c: &Connection, recurring: bool, action: &str, mut e: Edit) -> Resul
             .optional()?
             .context("Item not found")?;
         let changed = match (recurring, action) {
+            (false, "assign") => {
+                ensure!(e.space_id.is_some(), "Choose an assignment");
+                c.execute("UPDATE tasks SET space_id=? WHERE id=?", params![space, id])?
+            }
             (_, "delete") => c.execute(&format!("DELETE FROM {table} WHERE id=?"), [id])?,
             (true, "pause" | "resume") => c.execute(
                 "UPDATE rules SET active=? WHERE id=?",
                 params![action == "resume", id],
             )?,
             (true, "edit") => {
+                if e.space_id.is_some() {
+                    c.execute(
+                        "UPDATE tasks SET space_id=?1 WHERE occurrence GLOB ?2
+                        AND space_id IS (SELECT space_id FROM rules WHERE id=?3)
+                        AND id IN (SELECT id FROM checklist)",
+                        params![space, format!("{id}:*"), id],
+                    )?;
+                }
                 // Apply a changed window to live occurrences still using the previous default.
                 // Do not revive history, change a manual override, or reset due notifications.
                 if let Some(hours) = e.decay {
@@ -268,8 +283,9 @@ pub fn edit(c: &Connection, recurring: bool, action: &str, mut e: Edit) -> Resul
                     )?;
                 }
                 c.execute("UPDATE rules SET title=coalesce(?,title),category=coalesce(?,category),due=coalesce(?,due),decay=coalesce(?,decay),
-                frequency=coalesce(?,frequency),every=coalesce(?,every),lead=coalesce(?,lead) WHERE id=?",
-                params![title,e.category,e.due,e.decay,e.frequency,e.every,e.lead,id])?
+                frequency=coalesce(?,frequency),every=coalesce(?,every),lead=coalesce(?,lead),
+                space_id=nullif(coalesce(?,space_id),0) WHERE id=?",
+                params![title,e.category,e.due,e.decay,e.frequency,e.every,e.lead,e.space_id,id])?
             }
             (false, "complete" | "reopen") => c.execute(
                 "UPDATE tasks SET completed=? WHERE id=? AND completed<>?",
@@ -279,8 +295,17 @@ pub fn edit(c: &Connection, recurring: bool, action: &str, mut e: Edit) -> Resul
                 "UPDATE tasks SET title=coalesce(?,title),category=coalesce(?,category),
                 due=CASE WHEN ? THEN NULL ELSE coalesce(?,due) END,decay=coalesce(?,decay),
                 notified=CASE WHEN ?3 OR coalesce(?4,due) IS NOT due THEN 0
-                    WHEN coalesce(?5,decay)<>decay THEN notified & 3 ELSE notified END WHERE id=?6",
-                params![title, e.category, e.clear_due, e.due, e.decay, id],
+                    WHEN coalesce(?5,decay)<>decay THEN notified & 3 ELSE notified END,
+                space_id=nullif(coalesce(?7,space_id),0) WHERE id=?6",
+                params![
+                    title,
+                    e.category,
+                    e.clear_due,
+                    e.due,
+                    e.decay,
+                    id,
+                    e.space_id
+                ],
             )?,
             (false, "snooze") => c.execute(
                 "UPDATE tasks SET due=?,hidden=0,notified=0 WHERE id=? AND completed=0",
@@ -357,8 +382,8 @@ pub fn generate(c: &Connection, now: i64, tz: Tz) -> Result<()> {
             if due > now + (lead * 3600.) as i64 || ends.is_some_and(|e| due > e) {
                 break;
             }
-            c.execute("INSERT INTO tasks(title,category,due,decay,occurrence)
-                SELECT title,category,?,decay,? FROM rules WHERE id=? ON CONFLICT(occurrence) DO NOTHING",
+            c.execute("INSERT INTO tasks(title,category,due,decay,occurrence,space_id)
+                SELECT title,category,?,decay,?,space_id FROM rules WHERE id=? ON CONFLICT(occurrence) DO NOTHING",
                 params![due,format!("{id}:{due}"),id])?;
             due = advance(due, &f, n, tz)?;
         }

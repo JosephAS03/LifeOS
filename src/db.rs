@@ -22,6 +22,22 @@ impl Db {
                 COMMIT;",
             )?;
         }
+        for table in ["tasks", "rules", "events", "reminders"] {
+            if !c.column_exists(None, table, "space_id")? {
+                c.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN space_id INTEGER REFERENCES spaces(id)"
+                ))?;
+            }
+        }
+        // A repeating reminder advances in place; retain its previous occurrence for reports.
+        c.execute_batch("CREATE TABLE IF NOT EXISTS reminder_history(
+            id INTEGER NOT NULL, due INTEGER NOT NULL, message TEXT NOT NULL, space_id INTEGER REFERENCES spaces(id),
+            PRIMARY KEY(id,due));
+            CREATE TRIGGER IF NOT EXISTS archive_reminder BEFORE UPDATE OF due ON reminders
+            WHEN OLD.frequency IS NOT NULL AND OLD.due<NEW.due AND OLD.sent!=0
+            BEGIN
+                INSERT OR IGNORE INTO reminder_history VALUES(OLD.id,OLD.due,OLD.message,OLD.space_id);
+            END;")?;
         Ok(Self(Arc::new(Mutex::new(c)), tz))
     }
     pub async fn run<T: Send + 'static>(
@@ -121,6 +137,7 @@ pub fn finance(c: &Connection, from: NaiveDate) -> Result<Value> {
 pub fn snapshot(c: &Connection, tz: Tz, managed: bool) -> Result<Value> {
     let today = day(tz);
     let data = json!({
+        "spaces":crate::spaces::list(c)?,
         "tasks":tasks::list(c,managed)?,
         "rules":tasks::rules(c)?,
         "summary":summary(c,today,tz)?,
@@ -129,7 +146,7 @@ pub fn snapshot(c: &Connection, tz: Tz, managed: bool) -> Result<Value> {
         "moods":rows(c,"SELECT json_object('id',id,'title',title,'note',note,'at',at) FROM log WHERE domain='Mood' ORDER BY at DESC,id DESC LIMIT 100",[])?,
         "timeline":timeline(c,now(),100*365*86400,250)?,
         "reminders":rows(c,"SELECT json_object('id',id,'message',message,'due',due,'sent',sent,
-            'frequency',frequency,'every',every) FROM reminders
+            'frequency',frequency,'every',every,'space_id',space_id) FROM reminders
             ORDER BY (frequency IS NULL AND sent!=0),due LIMIT 200",[])?,
         "today":today,"zone":tz.name(),"server_ms":Utc::now().timestamp_millis()
     });
@@ -196,9 +213,10 @@ pub fn record(c: &Connection, domain: &str, p: &Value, tz: Tz) -> Result<Value> 
             if let Some(f) = frequency {
                 tasks::advance(due, f, every as u32, tz)?;
             }
+            let space = crate::spaces::target(c, p["space_id"].as_i64())?;
             c.execute(
-                "INSERT INTO reminders(message,due,frequency,every) VALUES(?,?,?,?)",
-                params![message, due, frequency, every],
+                "INSERT INTO reminders(message,due,frequency,every,space_id) VALUES(?,?,?,?,?)",
+                params![message, due, frequency, every, space],
             )?;
             let id = c.last_insert_rowid();
             log(c, "Reminders", &message, "Scheduled", None)?;

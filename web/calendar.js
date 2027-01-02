@@ -10,87 +10,192 @@ function eventTime(ts){
   const p=Object.fromEntries(parts.map(({type,value})=>[type,value]));
   return p.year+'-'+p.month+'-'+p.day+'T'+p.hour+':'+p.minute;
 }
+let calendarMode='day',summaryPeriod='month',calScope='',customRange=null;
+const dateKey=d=>d.toISOString().slice(0,10);
+function shiftDay(day,n){
+  const d=dayDate(day);d.setUTCDate(d.getUTCDate()+n);return dateKey(d);
+}
+function julian(day){
+  return String(1+Math.round((dayDate(day)-dayDate(day.slice(0,4)+'-01-01'))/86400000)).padStart(3,'0');
+}
+function calendarBounds(){
+  const mode=calendarMode==='summary'?summaryPeriod:calendarMode;
+  if(mode==='custom')return customRange||{from:calendarDay,to:calendarDay};
+  if(mode==='day')return {from:calendarDay,to:calendarDay};
+  if(mode==='week'){
+    const from=shiftDay(calendarDay,-dayDate(calendarDay).getUTCDay());
+    return {from,to:shiftDay(from,6)};
+  }
+  const d=dayDate(calendarDay.slice(0,7)+'-01'),months=mode==='quarter'?3:mode==='year'?12:1;
+  d.setUTCMonth(Math.floor(d.getUTCMonth()/months)*months);
+  const from=dateKey(d);
+  d.setUTCMonth(d.getUTCMonth()+months);d.setUTCDate(0);
+  return {from,to:dateKey(d)};
+}
+function calendarHeading(){
+  const {from,to}=calendarBounds(),mode=calendarMode==='summary'?summaryPeriod:calendarMode;
+  if(mode==='day')return dayLabel(calendarDay,{month:'short',day:'numeric',year:'numeric'})+' / J'+julian(calendarDay);
+  if(mode==='month')return dayLabel(from,{month:'long',year:'numeric'});
+  if(mode==='quarter')return 'Q'+(Math.floor(dayDate(from).getUTCMonth()/3)+1)+' '+from.slice(0,4);
+  if(mode==='year')return from.slice(0,4);
+  return dayLabel(from,{month:'short',day:'numeric',year:from.slice(0,4)===to.slice(0,4)?undefined:'numeric'})+' to '+dayLabel(to,{month:'short',day:'numeric',year:'numeric'});
+}
+function calMatches(id){
+  return !calScope||(calScope==='none'?!id:lineage(id).some(s=>s.id===Number(calScope)));
+}
 function dayItems(){
-  const days=new Map(),month=calendarDay.slice(0,7);
-  const first=dayDate(month+'-01');
-  const end=new Date(first);end.setUTCMonth(end.getUTCMonth()+1);
-  for(const [index,t] of data.calendar.items.entries()){
-    if(calendarFilter!=='all'&&t.kind!==calendarFilter)continue;
+  const days=new Map(),{from,to}=calendarBounds();
+  for(const [index,t] of (data.calendar.items||[]).entries()){
+    if(calendarFilter!=='all'&&t.kind!==calendarFilter||!calMatches(t.space_id))continue;
     if(t.expires!=null&&t.expires<=now())continue;
     const start=eventTime(t.due).slice(0,10),last=t.finish?eventTime(t.finish-1).slice(0,10):start;
-    const day=start<month+'-01'?new Date(first):dayDate(start);
-    for(;day<end && day.toISOString().slice(0,10)<=last;day.setUTCDate(day.getUTCDate()+1)){
-      const key=day.toISOString().slice(0,10);
+    for(let key=start<from?from:start;key<=to&&key<=last;key=shiftDay(key,1)){
       if(!days.has(key))days.set(key,[]);
       days.get(key).push({...t,index});
     }
   }
   return days;
 }
+function segments(action,options,current){
+  return `<div class="segments">${Object.entries(options).map(([key,name])=>`<button data-action="cal-${action}:${key}" aria-pressed="${current===key}">${name}</button>`).join('')}</div>`;
+}
 function calendarView(){
-  const month=calendarDay.slice(0,7),first=dayDate(month+'-01'),days=dayItems();
-  const calendarTitle=dayLabel(calendarDay,{month:'long',year:'numeric'});
+  const summary=calendarMode==='summary',custom=summary&&summaryPeriod==='custom';
   const filters=Object.entries({all:'All',event:'Events',...(data.google_connected?{google:'Google'}:{}),task:'Tasks',reminder:'Reminders'});
-  const cells=Array.from({length:first.getUTCDay()},()=>'<div class="off"></div>');
-  for(let date=new Date(first);date.getUTCMonth()===first.getUTCMonth();date.setUTCDate(date.getUTCDate()+1)){
-    const day=date.toISOString().slice(0,10),rows=days.get(day)||[];
-    const kinds=[...new Set(rows.map(r=>'type-'+r.kind))];
-    cells.push(`<button data-date="${day}" aria-label="${dayLabel(day,{month:'long',day:'numeric'})}, ${rows.length} items"
+  const scope=`<select id="cal-scope" aria-label="Filter by project or organization"><option value="">All projects &amp; organizations</option><option value="none" ${calScope==='none'?'selected':''}>Unassigned</option>${spaceOptions(+calScope,false,0,true)}</select>`;
+  const period=segments('period',{month:'Monthly',quarter:'Quarterly',year:'Yearly',custom:'Custom'},summaryPeriod);
+  const {from,to}=calendarBounds();
+  const nav=custom?`<form id="cal-custom">${field('From','from','date',from,'required min="1970-01-01" max="2999-12-31"')}${field('Through','to','date',to,'required min="1970-01-01" max="2999-12-31"')}<button>Apply</button></form>`:
+    `<div class="actions">${btn('cal-prev','chevron-right','Previous period','plain')}<h2>${calendarHeading()}</h2>${btn('cal-next','chevron-right','Next period','plain')}</div>`;
+  return title('Calendar',btn('cal-refresh','refresh-cw','Refresh calendar','plain')+btn('cal-new','plus','Add event','primary'))+
+    `<div class="cal-bar">${segments('mode',{day:'Day',week:'Week',month:'Month',summary:'Summary'},calendarMode)}${summary?period:`<input aria-label="Jump to date" id="cal-date" type="date" value="${calendarDay}" min="1970-01-01" max="2999-12-31">`}</div>
+    <div class="month-head">${nav}${custom?'':btn('cal-today','calendar-days','Today')}</div>
+    <div class="cal-bar">${summary?'':`<div class="filters">${filters.map(([k,label])=>`<button data-kind="${k}" aria-pressed="${calendarFilter===k}">${k==='all'?'':'<i class="type-'+k+'"></i>'}${label}</button>`).join('')}</div>`}${scope}</div>
+    ${data.calendar.warning?'<p role="alert">'+esc(data.calendar.warning)+'</p>':''}
+    ${summary?calendarReport():calendarSchedule()}`;
+}
+function calendarSchedule(){
+  const days=dayItems(),{from,to}=calendarBounds(),rows=days.get(calendarDay)||[];
+  const agenda=(day,entries,compact=false)=>`<section class="agenda">
+    <h2>${dayLabel(day,{weekday:'long',month:'short',day:'numeric'})}<small>J${julian(day)}</small></h2>
+    <small>${esc(data.zone)} / ${entries.length} ${entries.length===1?'item':'items'}</small>
+    ${entries.map(t=>agendaItem(t,day)).join('')||(compact?'<p class="muted">Nothing scheduled</p>':empty('calendar-days','Nothing scheduled'))}</section>`;
+  if(calendarMode==='week')return '<div class="week-agenda">'+Array.from({length:7},(_,i)=>{
+    const day=shiftDay(from,i);
+    return `<div class="week-line"><button data-date="${day}" class="week-date ${day===data.today?'today':''}">${dayLabel(day,{weekday:'short',month:'short',day:'numeric'})}<small>J${julian(day)}</small></button>
+      <div>${(days.get(day)||[]).map(t=>agendaItem(t,day)).join('')||'<small>Nothing scheduled</small>'}</div></div>`;
+  }).join('')+'</div>';
+  if(calendarMode==='day'){
+    const week=shiftDay(calendarDay,-dayDate(calendarDay).getUTCDay());
+    return `<div class="week-strip">${Array.from({length:7},(_,i)=>{
+      const key=shiftDay(week,i);
+      return `<button data-date="${key}" aria-pressed="${key===calendarDay}" class="${key===data.today?'today':''}">${dayLabel(key,{weekday:'short'})}<strong>${dayDate(key).getUTCDate()}</strong><small>J${julian(key)}</small></button>`;
+    }).join('')}</div>${agenda(calendarDay,rows)}`;
+  }
+  const cells=Array.from({length:dayDate(from).getUTCDay()},()=>'<div class="off"></div>');
+  for(let day=from;day<=to;day=shiftDay(day,1)){
+    const entries=days.get(day)||[];
+    const kinds=[...new Set(entries.map(r=>'type-'+r.kind))];
+    cells.push(`<button data-date="${day}" aria-label="${dayLabel(day,{month:'long',day:'numeric'})}, J${julian(day)}, ${entries.length} items"
         aria-pressed="${day===calendarDay}" class="day ${day===data.today?'today':''}">
-        <b>${date.getUTCDate()}</b><span class="dots">${kinds.map(k=>'<i class="'+k+'"></i>').join('')}</span>
-        ${rows.slice(0,2).map(r=>`<span class="entry type-${r.kind}">${esc(r.title)}</span>`).join('')}
-        ${rows.length>2?'<small>+'+(rows.length-2)+' more</small>':''}</button>`);
+        <span class="date-pair"><b>${dayDate(day).getUTCDate()}</b><em>J${julian(day)}</em></span><span class="dots">${kinds.map(k=>'<i class="'+k+'"></i>').join('')}</span>
+        ${entries.slice(0,2).map(r=>`<span class="entry type-${r.kind}">${spaceMap.has(r.space_id)?swatch(spaceMap.get(r.space_id)):''}${esc(r.title)}</span>`).join('')}
+        ${entries.length>2?'<small>+'+(entries.length-2)+' more</small>':''}</button>`);
   }
   while(cells.length%7)cells.push('<div class="off"></div>');
-  return title('Calendar',btn('cal-refresh','refresh-cw','Refresh calendar','plain')+btn('cal-new','plus','Add event','primary'))+
-    `<div class="month-head"><div class="actions">${btn('cal-prev','chevron-right','Previous month','plain')}
-       <h2>${calendarTitle}</h2>${btn('cal-next','chevron-right','Next month','plain')}</div>
-       ${btn('cal-today','calendar-days','Today')}</div>
-     <div class="filters">${filters.map(([k,label])=>`<button data-kind="${k}" aria-pressed="${calendarFilter===k}">
-       ${k==='all'?'':'<i class="type-'+k+'"></i>'}${label}</button>`).join('')}</div>
-     ${data.calendar.warning?'<p role="alert">'+esc(data.calendar.warning)+'</p>':''}
-     <div class="calendar-body">
-       <div class="month-grid">${['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(day=>'<strong>'+day+'</strong>').join('')}${cells.join('')}</div>
-       <section class="agenda"><h2>${dayLabel(calendarDay,{weekday:'long',month:'short',day:'numeric'})}</h2><small>${esc(data.zone)}</small>
-         ${(days.get(calendarDay)||[]).map(agendaItem).join('')||empty('calendar-days','Nothing scheduled')}
-       </section>
-     </div>`;
+  return `<div class="calendar-body"><div class="month-grid">${['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(day=>'<strong>'+day+'</strong>').join('')}${cells.join('')}</div>${agenda(calendarDay,rows)}</div>`;
 }
-function agendaItem(item){
+function calendarReport(){
+  const projects=new Map(),orgs=new Map(),all=new Map();
+  function add(map,id,row){
+    const total=map.get(id)||{events:0,seconds:0,all_day:0,tasks:0,done:0,planned:0,reminders:0};
+    for(const key in total)total[key]+=row[key];
+    map.set(id,total);
+  }
+  for(const row of data.calendar.rows||[]){
+    if(!calMatches(row.space_id))continue;
+    add(all,0,row);
+    const chain=lineage(row.space_id);
+    const project=chain[0]?.kind==='project'?chain.shift():null;
+    add(projects,project?.id||0,row);
+    if(!chain.length)add(orgs,0,row);
+    for(const org of chain)add(orgs,org.id,row);
+  }
+  if(!all.size)return empty('chart-no-axes-column','No activity in this range');
+  const hours=s=>(s/3600).toLocaleString('en-US',{maximumFractionDigits:2})+' h';
+  const total=all.get(0);
+  function report(title,groups,none){
+    const ordered=[...groups].sort(([a,x],[b,y])=>y.events-x.events||y.seconds-x.seconds||a-b);
+    return `<section class="report"><h2>${title}</h2><div class="scroll"><table><thead><tr>
+    ${['Name','Events','All-day','Timed hours','Tasks done','Planned tasks','Reminders'].map(k=>'<th>'+k+'</th>').join('')}</tr></thead><tbody>
+    ${ordered.map(([id,t])=>`<tr><td>${id?`<a href="${spaceLink(spaceMap.get(id))}">${spaceTag(id)}${spaceMap.get(id).archived?' (archived)':''}</a>`:none}</td>
+    <td>${t.events}</td><td>${t.all_day}</td><td>${hours(t.seconds)}</td><td>${t.done} / ${t.tasks}</td><td>${t.planned}</td><td>${t.reminders}</td></tr>`).join('')}</tbody></table></div></section>`;
+  }
+  return `<div class="report-totals">${[['Events',total.events],['All-day',total.all_day],['Timed hours',hours(total.seconds)],['Tasks done',total.done+' / '+total.tasks],['Planned tasks',total.planned],['Reminders',total.reminders]].map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join('')}</div>`+
+    report('Projects',projects,'No project')+report('Organizations including descendants',orgs,'No organization');
+}
+async function selectCalendarDay(key){
+  if(!key||key<'1970-01-01'||key>'2999-12-31')return;
+  const month=calendarDay.slice(0,7);calendarDay=key;
+  if(calendarMode==='month'&&key.startsWith(month))return render();
+  if(calendarMode==='week')calendarMode='day';
+  return calendarAction('cal-refresh');
+}
+document.addEventListener('change',e=>{
+  if(e.target.id==='cal-date')selectCalendarDay(e.target.value);
+  if(e.target.id==='cal-scope'){calScope=e.target.value;render();}
+});
+document.addEventListener('submit',e=>{
+  if(e.target.id!=='cal-custom')return;
+  e.preventDefault();
+  const range=Object.fromEntries(new FormData(e.target));
+  if(range.from>range.to||dayDate(range.to)-dayDate(range.from)>=3660*86400000)return toast('Choose a valid range of up to ten years.');
+  customRange=range;calendarDay=range.from;calendarAction('cal-refresh');
+});
+
+function agendaItem(item,day){
   const clock=ts=>stamp(ts,{timeZone:data.zone,hour:'numeric',minute:'2-digit'});
   const start=eventTime(item.due).slice(0,10);
   const finish=item.finish&&eventTime(item.finish).slice(0,10);
-  const time=item.all_day?'All day':(start<calendarDay?'Ongoing':clock(item.due))+
-    (finish?' to '+(finish===calendarDay?clock(item.finish):dayLabel(finish,{month:'short',day:'numeric'})+' '+clock(item.finish)):'');
+  const time=item.all_day?'All day':(start<day?'Ongoing':clock(item.due))+
+    (finish?' to '+(finish===day?clock(item.finish):dayLabel(finish,{month:'short',day:'numeric'})+' '+clock(item.finish)):'');
   const edit=['google','event'].includes(item.kind)&&!item.readonly;
   const task=item.kind==='task'&&data.tasks.find(t=>t.id===item.id&&isVisible(t));
   return `<div class="agenda-item"><i class="type-${item.kind}"></i><div>
     <small>${itemTypes[item.kind]} ${item.category?' / '+esc(item.category):''}</small>
-    <strong>${esc(item.title)}</strong><time>${esc(time)}</time>
+    <strong>${esc(item.title)}</strong><time>${esc(time)}</time>${spaceTag(item.space_id)}
     ${item.location?'<small>'+esc(item.location)+'</small>':''}</div>
     ${edit?btn('cal-edit:'+item.index,'pencil','Edit event','plain'):task?
       `<button class="plain ${task.completed?'positive':''}" data-check="${task.id}" role="checkbox"
        aria-label="${esc(task.title)}" aria-checked="${!!task.completed}">${icon(task.completed?'circle-check':'circle-dashed')}</button>`:''}</div>`;
 }
 async function calendarAction(action){
-  if(action==='cal-new')return eventEditor();
+  if(action==='cal-new')return eventEditor(null,Number(calScope)||null);
   if(action.startsWith('cal-edit:'))return eventEditor(data.calendar.items[Number(action.split(':')[1])]);
+  if(action.startsWith('cal-mode:'))calendarMode=action.split(':')[1];
+  if(action.startsWith('cal-period:')){
+    summaryPeriod=action.split(':')[1];
+    if(summaryPeriod==='custom')customRange||={from:calendarDay.slice(0,7)+'-01',to:calendarDay};
+  }
   if(action==='cal-today')calendarDay=data.today;
   if(action==='cal-prev'||action==='cal-next'){
-    const d=dayDate(calendarDay.slice(0,7)+'-01');
-    d.setUTCMonth(d.getUTCMonth()+(action==='cal-next'?1:-1));
+    const dir=action==='cal-next'?1:-1,mode=calendarMode==='summary'?summaryPeriod:calendarMode;
+    const d=dayDate(calendarBounds().from);
+    if(mode==='day'||mode==='week')d.setUTCDate(d.getUTCDate()+dir*(mode==='week'?7:1));
+    else d.setUTCMonth(d.getUTCMonth()+dir*(mode==='quarter'?3:mode==='year'?12:1));
     if(d.getUTCFullYear()<1970||d.getUTCFullYear()>2999)return;
-    calendarDay=d.toISOString().slice(0,10);
+    calendarDay=dateKey(d);
   }
   try{await refresh();}catch(e){toast(e.message);}
 }
-function eventEditor(item){
+function eventEditor(item,spaceId){
   const form=$('#editor'),all=!!item?.all_day;
   const when=(key,hour)=>item?eventTime(item[key]-(all&&key==='finish'?1:0)).slice(0,all?10:16):calendarDay+'T'+hour;
   const destination=item?item.kind:'event';
   form.innerHTML=`<div class="heading"><h2>${item?'Edit':'Add'} event</h2>${btn('close','x','Close','plain')}</div>
     ${field('Title','title','text',item?.title||'','required maxlength="240"')}
     ${data.google_connected&&!item?'<label>Calendar<select name="destination"><option value="event">LifeOS</option><option value="google">Google Calendar</option></select></label>':'<p class="event-source">'+itemTypes[destination]+' calendar</p>'}
+    ${assignmentField(item?.space_id||spaceId)}
     <label class="pick"><input type="checkbox" name="all_day" ${all?'checked':''}>All day</label>
     <p class="event-source">${esc(data.zone)}</p>
     ${field('Starts','start',all?'date':'datetime-local',when('due','09:00'),'required')}
@@ -111,13 +216,17 @@ function eventEditor(item){
     const input=Object.fromEntries(new FormData(form));
     const google=(input.destination||destination)==='google';
     input.all_day=fields.all_day.checked;
+    if(input.space_id && (item||input.space_id!=='0'))input.space_id=Number(input.space_id);else delete input.space_id;
     if(item){input.id=item.id;input.etag=item.etag;}
     save.disabled=true;err.hidden=true;
     try{
       if(remove)await api('calendar/remove',{id:Number(item.id)});
       else await api('calendar/'+(google?'google':'save'),input);
       if(!remove)calendarDay=input.start.slice(0,10);
-      calendarFilter='all';$('dialog').close();await refresh();
+      if(!remove&&!calMatches(input.space_id??item?.space_id))calScope='';
+      calendarFilter='all';$('dialog').close();
+      if(page!=='calendar'){calendarMode='day';calScope='';location.hash='#calendar';}
+      else await refresh();
     }catch(e){if(err.isConnected){err.textContent=e.message;err.hidden=false;}else toast(e.message);}
     finally{save.disabled=false;}
   };

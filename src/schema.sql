@@ -1,5 +1,22 @@
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS sessions(
+    digest TEXT PRIMARY KEY, admin INTEGER NOT NULL, linked INTEGER NOT NULL, expires INTEGER NOT NULL
+);
+DELETE FROM sessions WHERE expires<=unixepoch();
+CREATE TABLE IF NOT EXISTS spaces(
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('project','organization')),
+    name TEXT NOT NULL, color TEXT NOT NULL, parent INTEGER REFERENCES spaces(id),
+    archived INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS space_parent ON spaces(parent);
+CREATE TABLE IF NOT EXISTS space_posts(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, space_id INTEGER NOT NULL REFERENCES spaces(id),
+    kind TEXT NOT NULL, title TEXT NOT NULL, url TEXT, at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE IF NOT EXISTS google_spaces(
+    event TEXT PRIMARY KEY, space_id INTEGER NOT NULL REFERENCES spaces(id)
+);
 CREATE TABLE IF NOT EXISTS tasks(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,

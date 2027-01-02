@@ -264,13 +264,30 @@ impl Google {
             }
             page = data["nextPageToken"].as_str().map(String::from);
             if page.is_none() {
-                return Ok(result);
+                return db
+                    .run(move |c| {
+                        use rusqlite::OptionalExtension;
+                        let mut q =
+                            c.prepare("SELECT space_id FROM google_spaces WHERE event=?")?;
+                        for event in &mut result {
+                            let id = event["id"].as_str().unwrap();
+                            event["space_id"] =
+                                json!(q.query_row([id], |r| r.get::<_, i64>(0)).optional()?);
+                        }
+                        Ok(result)
+                    })
+                    .await;
             }
         }
         anyhow::bail!("Google Calendar returned too many pages.")
     }
     pub async fn save(&self, db: &Db, http: &Client, event: Event) -> Result<Value> {
         let [start, end] = event.times(db.1)?;
+        let assignment = event.space_id;
+        let space = db
+            .run(move |c| crate::spaces::target(c, assignment))
+            .await?;
+        let existing = event.id.clone();
         let point = |ts| {
             if event.all_day {
                 json!({"date":DateTime::from_timestamp(ts,0).unwrap().with_timezone(&db.1).date_naive()})
@@ -312,6 +329,31 @@ impl Google {
             res.status().is_success(),
             "Google could not save this event. Check access and refresh."
         );
+        // Keep LifeOS project names and organization metadata off Google.
+        if assignment.is_some() {
+            let id = if let Some(id) = existing {
+                id
+            } else {
+                res.json::<Value>()
+                    .await
+                    .context("Saved on Google. Refresh to assign a project.")?["id"]
+                    .as_str()
+                    .context("Saved on Google. Refresh to assign a project.")?
+                    .to_owned()
+            };
+            db.run(move |c| {
+                if let Some(space) = space {
+                    c.execute(
+                        "INSERT OR REPLACE INTO google_spaces VALUES(?,?)",
+                        rusqlite::params![id, space],
+                    )?;
+                } else {
+                    c.execute("DELETE FROM google_spaces WHERE event=?", [id])?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
         Ok(json!({"ok":true}))
     }
 }
@@ -359,7 +401,8 @@ mod tests {
             }).post(|Json(body):Json<Value>|async move{
                 assert_eq!(body["start"]["date"],"2026-05-03");
                 assert_eq!(body["end"]["date"],"2026-05-04");
-                StatusCode::OK
+                assert!(body.get("space_id").is_none());
+                Json(json!({"id":"a"}))
             }))
             .route("/events/abc",patch(|h:HeaderMap|async move{
                 if h["if-match"]=="\"old\"" {StatusCode::PRECONDITION_FAILED}else{StatusCode::OK}
@@ -397,10 +440,21 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0]["all_day"], true);
         assert_eq!(results[1]["all_day"], false);
-        let mut event =
-            json!({"title":"Example","all_day":true,"start":"2026-05-03","finish":"2026-05-03"});
+        db.run(|c| {
+            crate::spaces::edit(
+                c,
+                &json!({"action":"save","name":"Local","kind":"project","color":"#11AA33"}),
+            )
+        })
+        .await?;
+        let mut event = json!({"title":"Example","all_day":true,"start":"2026-05-03","finish":"2026-05-03","space_id":1});
         g.save(&db, &http, serde_json::from_value(event.clone())?)
             .await?;
+        let results = g
+            .events(&db, &http, calendar::bounds("2026-05-01".parse()?, db.1)?)
+            .await?;
+        assert_eq!(results[0]["space_id"], 1);
+        assert!(results[1]["space_id"].is_null());
         event["id"] = json!("abc");
         event["etag"] = json!("\"old\"");
         assert!(g

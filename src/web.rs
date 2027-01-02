@@ -17,13 +17,11 @@ use axum::{
     Extension, Json, Router,
 };
 use hmac::{Hmac, Mac};
+use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct App {
@@ -36,7 +34,6 @@ pub struct App {
     pub setup_code: Option<String>,
     pub preview: bool,
     pub auth_lock: Arc<tokio::sync::Mutex<()>>,
-    pub sessions: Arc<Mutex<HashMap<String, (i64, Role)>>>,
     pub secure: bool,
     pub http: reqwest::Client,
 }
@@ -75,26 +72,164 @@ pub enum Role {
     Admin,
     User,
 }
+#[derive(Clone, Copy)]
+struct Linked(bool);
+pub(crate) fn session_digest(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+fn end_user_sessions(c: &rusqlite::Connection) -> Result<()> {
+    c.execute("DELETE FROM sessions WHERE admin=0", [])?;
+    c.execute("UPDATE sessions SET linked=0 WHERE linked=1", [])?;
+    Ok(())
+}
+
+// Switching rotates the cookie but does not extend the original lifetime.
+async fn issue_session(
+    app: &App,
+    h: &HeaderMap,
+    role: Role,
+    linked: bool,
+    rotate: bool,
+) -> Result<(HeaderMap, Json<Value>), Failure> {
+    let old = session_digest(session(h));
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    let hash = session_digest(&token);
+    let expires = app
+        .db
+        .run(move |c| {
+            c.execute("DELETE FROM sessions WHERE expires<=unixepoch()", [])?;
+            let expires = if rotate {
+                c.query_row("SELECT expires FROM sessions WHERE digest=?", [&old], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+                .context("Session expired")?
+            } else {
+                db::now() + 30 * 86400
+            };
+            c.execute("DELETE FROM sessions WHERE digest=?", [old])?;
+            c.execute(
+                "INSERT INTO sessions VALUES(?,?,?,?)",
+                params![hash, role == Role::Admin, linked, expires],
+            )?;
+            delivery::set(c, "login", &delivery::today())?;
+            Ok(expires)
+        })
+        .await?;
+    let secure = if app.secure { "; Secure" } else { "" };
+    let cookie = format!(
+        "lifeos={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}",
+        expires - db::now()
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
+    Ok((headers, Json(json!({"ok":true}))))
+}
+async fn accounts(
+    State(app): State<App>,
+    Extension(role): Extension<Role>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Result<impl IntoResponse, Failure> {
+    let _lock = app.auth_lock.lock().await;
+    let digest = session_digest(session(&headers));
+    let linked = app
+        .db
+        .run(move |c| {
+            Ok(c.query_row(
+                "SELECT linked FROM sessions WHERE digest=? AND expires>unixepoch()",
+                [digest],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?)
+        })
+        .await?
+        .ok_or_else(denied)?;
+    let (next, link) = match input["action"].as_str() {
+        Some("link") if role == Role::Admin => {
+            let hash = app
+                .db
+                .run(user_hash)
+                .await?
+                .context("Set up the User account first.")?;
+            let password = input["password"].as_str().unwrap_or_default().to_owned();
+            if !tokio::task::spawn_blocking(move || {
+                PasswordHash::new(&hash).is_ok_and(|h| {
+                    Argon2::default()
+                        .verify_password(password.as_bytes(), &h)
+                        .is_ok()
+                })
+            })
+            .await
+            .context("Verification failed")?
+            {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                return Err(Failure(
+                    StatusCode::FORBIDDEN,
+                    "Incorrect User password.".into(),
+                ));
+            }
+            (Role::User, true)
+        }
+        Some("switch") if linked => (
+            if role == Role::Admin {
+                Role::User
+            } else {
+                Role::Admin
+            },
+            true,
+        ),
+        Some("unlink") if linked => (role, false),
+        _ => {
+            return Err(Failure(
+                StatusCode::FORBIDDEN,
+                "This account is not linked on this device.".into(),
+            ))
+        }
+    };
+    issue_session(&app, &headers, next, link, true).await
+}
 async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let h = req.headers();
     if h.get("x-lifeos").and_then(|x| x.to_str().ok()) != Some("console") {
         return StatusCode::FORBIDDEN.into_response();
     }
     if req.uri().path() != "/api/login" {
-        let role = app
-            .sessions
-            .lock()
-            .unwrap()
-            .get(session(h))
-            .filter(|(expiry, _)| *expiry > db::now())
-            .map(|(_, role)| *role);
-        let Some(role) = role else {
-            return denied().into_response();
+        let digest = session_digest(session(h));
+        let (role, linked) = match app
+            .db
+            .run(move |c| {
+                Ok(c.query_row(
+                    "SELECT admin,linked FROM sessions WHERE digest=? AND expires>unixepoch()",
+                    [digest],
+                    |r| {
+                        Ok((
+                            if r.get::<_, bool>(0)? {
+                                Role::Admin
+                            } else {
+                                Role::User
+                            },
+                            r.get::<_, bool>(1)?,
+                        ))
+                    },
+                )
+                .optional()?)
+            })
+            .await
+        {
+            Ok(Some(s)) => s,
+            Ok(None) => return denied().into_response(),
+            Err(e) => return Failure::from(e).into_response(),
         };
+        req.extensions_mut().insert(Linked(linked));
         if role == Role::User
             && !matches!(
                 req.uri().path(),
                 "/api/state"
+                    | "/api/accounts"
+                    | "/api/spaces"
+                    | "/api/tasks/assign"
+                    | "/api/calendar/range"
                     | "/api/logout"
                     | "/api/tasks/create"
                     | "/api/tasks/complete"
@@ -165,17 +300,15 @@ async fn set_user(State(app): State<App>, Json(input): Json<Value>) -> Api {
                 user_hash(c)?.is_some(),
                 "Finish user setup before resetting the password."
             );
-            delivery::set(c, "user_hash", &hash)
+            delivery::set(c, "user_hash", &hash)?;
+            end_user_sessions(c)
         })
         .await?;
-    app.sessions
-        .lock()
-        .unwrap()
-        .retain(|_, (_, role)| *role == Role::Admin);
     Ok(Json(json!({"ok":true})))
 }
 async fn login(
     State(app): State<App>,
+    headers: HeaderMap,
     Json(data): Json<Value>,
 ) -> Result<impl IntoResponse, Failure> {
     let _guard = app.auth_lock.try_lock().map_err(|_| {
@@ -305,19 +438,7 @@ async fn login(
             })
             .await?;
     }
-    app.db
-        .run(|c| delivery::set(c, "login", &delivery::today()))
-        .await?;
-    let token = hex::encode(rand::random::<[u8; 32]>());
-    let mut sessions = app.sessions.lock().unwrap();
-    sessions.retain(|_, (expiry, _)| *expiry > db::now());
-    sessions.insert(token.clone(), (db::now() + 43200, role));
-    let secure = if app.secure { "; Secure" } else { "" };
-    let cookie =
-        format!("lifeos={token}; Path=/; Max-Age=43200; HttpOnly; SameSite=Strict{secure}");
-    let mut headers = HeaderMap::new();
-    headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
-    Ok((headers, Json(json!({"ok":true}))))
+    issue_session(&app, &headers, role, false, false).await
 }
 fn user_hash(c: &rusqlite::Connection) -> Result<Option<String>> {
     delivery::get(c, "user_hash")
@@ -325,18 +446,25 @@ fn user_hash(c: &rusqlite::Connection) -> Result<Option<String>> {
 pub fn password_hash(c: &rusqlite::Connection) -> Result<Option<String>> {
     delivery::get(c, "admin_hash")
 }
-async fn logout(State(app): State<App>, h: HeaderMap) -> impl IntoResponse {
-    app.sessions.lock().unwrap().remove(session(&h));
-    (
+async fn logout(State(app): State<App>, h: HeaderMap) -> Result<impl IntoResponse, Failure> {
+    let digest = session_digest(session(&h));
+    app.db
+        .run(move |c| {
+            c.execute("DELETE FROM sessions WHERE digest=?", [digest])?;
+            Ok(())
+        })
+        .await?;
+    Ok((
         [(
             header::SET_COOKIE,
             "lifeos=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict",
         )],
         Json(json!({"ok":true})),
-    )
+    ))
 }
 #[derive(Deserialize)]
 struct View {
+    spaces: Option<bool>,
     manage: Option<bool>,
     task_summary: Option<bool>,
     from: Option<chrono::NaiveDate>,
@@ -347,6 +475,7 @@ struct View {
 async fn state(
     State(app): State<App>,
     Extension(role): Extension<Role>,
+    Extension(Linked(linked)): Extension<Linked>,
     Query(view): Query<View>,
 ) -> Api {
     let tz = app.db.1;
@@ -361,10 +490,13 @@ async fn state(
         .db
         .run(move |c| {
             let mut data = db::snapshot(c, tz, view.manage.unwrap_or(false))?;
+            data["linked"]=json!(linked);
+            data["posts"]=crate::spaces::posts(c,view.spaces.unwrap_or(false))?;
             data["role"] = json!(if admin { "admin" } else { "user" });
             data["user_name"] = json!(delivery::get(c, "user_name")?);
             data["user_username"] = json!(delivery::get(c, "user_username")?);
             if admin {
+                data["user_sessions"]=json!(c.query_row("SELECT count(*) FROM sessions WHERE (admin=0 OR linked=1) AND expires>unixepoch()",[],|r|r.get::<_,i64>(0))?);
                 data["user_configured"] = json!(user_hash(c)?.is_some());
                 data["apple_enabled"] = json!(delivery::get(c, "apple_key")?.is_some());
             } else {
@@ -391,13 +523,6 @@ async fn state(
         .await?;
     if admin {
         data["google_configured"] = json!(app.google.is_some());
-        data["user_sessions"] = json!(app
-            .sessions
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|(until, r)| *until > db::now() && *r == Role::User)
-            .count());
         data["github"] = json!(app.updates.status().await);
         data["discord"] = json!(app.bot.status.read().await.as_str());
         data["voice_monkey"] = json!(app.voice.is_some());
@@ -411,6 +536,21 @@ async fn state(
         data["finance_sync"] = fin.status().await;
     }
     Ok(Json(data))
+}
+async fn space_action(
+    State(app): State<App>,
+    Extension(role): Extension<Role>,
+    Json(input): Json<Value>,
+) -> Api {
+    if input["action"] == "restore" && role != Role::Admin {
+        return Err(Failure(
+            StatusCode::FORBIDDEN,
+            "Only Admin can reactivate archives.".into(),
+        ));
+    }
+    Ok(Json(
+        app.db.run(move |c| crate::spaces::edit(c, &input)).await?,
+    ))
 }
 async fn override_today(State(app): State<App>, Json(input): Json<tasks::Override>) -> Api {
     let tz = app.db.1;
@@ -551,10 +691,7 @@ async fn sync(State(app): State<App>) -> Api {
 
 async fn sign_out_user(State(app): State<App>) -> Api {
     let _lock = app.auth_lock.lock().await;
-    app.sessions
-        .lock()
-        .unwrap()
-        .retain(|_, (_, role)| *role == Role::Admin);
+    app.db.run(end_user_sessions).await?;
     Ok(Json(json!({"ok":true})))
 }
 async fn apple_key(State(app): State<App>, Json(input): Json<Value>) -> Api {
@@ -655,18 +792,19 @@ async fn google_auth(
 }
 async fn calendar_month(State(app): State<App>, Json(input): Json<Value>) -> Api {
     let tz = app.db.1;
-    let date = input["date"]
-        .as_str()
-        .unwrap_or_default()
-        .parse()
-        .context("Invalid date")?;
-    let bounds = crate::calendar::bounds(date, tz)?;
-    let (mut items, connected) = app
+    let bounds = crate::calendar::range(&input, tz)?;
+    let summary = input["summary"] == true;
+    let (mut items, connected, counts) = app
         .db
         .run(move |c| {
             Ok((
                 crate::calendar::month(c, bounds, tz)?,
                 delivery::get(c, "google_refresh")?.is_some(),
+                if summary {
+                    crate::calendar::task_counts(c, bounds)?
+                } else {
+                    Value::Null
+                },
             ))
         })
         .await?;
@@ -678,6 +816,11 @@ async fn calendar_month(State(app): State<App>, Json(input): Json<Value>) -> Api
         }
     }
     items.sort_by_key(|v| v["due"].as_i64());
+    if summary {
+        return Ok(Json(
+            json!({"rows":crate::calendar::summarize(&items,&counts,bounds),"warning":warning}),
+        ));
+    }
     Ok(Json(json!({"items":items,"warning":warning})))
 }
 async fn local_event(State(app): State<App>, Json(input): Json<crate::calendar::Event>) -> Api {
@@ -743,6 +886,9 @@ async fn bridge(State(app): State<App>, h: HeaderMap, body: Bytes) -> Api {
 pub fn router(app: App) -> Router {
     let api = Router::new()
         .route("/api/login", post(login))
+        .route("/api/accounts", post(accounts))
+        .route("/api/spaces", post(space_action))
+        .route("/api/calendar/range", post(calendar_month))
         .route("/api/admin/user", post(set_user))
         .route("/api/admin/user/setup", post(user_code))
         .route("/api/admin/sessions/end", post(sign_out_user))
@@ -772,6 +918,7 @@ pub fn router(app: App) -> Router {
         .route("/lake.jpg",get(||async{([(header::CONTENT_TYPE,"image/jpeg")],include_bytes!("../web/lake.jpg").as_slice())}))
         .route("/app.js",get(||async{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../web/app.js"))}))
         .route("/calendar.js",get(||async{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../web/calendar.js"))}))
+        .route("/spaces.js",get(||async{([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../web/spaces.js"))}))
         .route("/app.css",get(||async{([(header::CONTENT_TYPE,"text/css")],include_str!("../web/app.css"))}))
         .route("/icons.svg",get(||async{([(header::CONTENT_TYPE,"image/svg+xml")],include_str!("../web/icons.svg"))}))
         .layer(middleware::from_fn(|req:Request,next:Next|async move{

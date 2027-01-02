@@ -20,12 +20,25 @@ fn app() -> web::App {
         setup_code: Some("owner-only".into()),
         preview: true,
         secure: true,
-        sessions: Default::default(),
         auth_lock: Default::default(),
         http,
     }
 }
 
+async fn seed_session(state: &web::App, token: &str, role: web::Role) {
+    let digest = web::session_digest(token);
+    state
+        .db
+        .run(move |c| {
+            c.execute(
+                "INSERT INTO sessions VALUES(?,?,0,unixepoch()+300)",
+                rusqlite::params![digest, role == web::Role::Admin],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
 async fn request(app: &Router, path: &str, cookie: &str, body: Value) -> (u16, String, Value) {
     let r = Request::builder()
         .method(if body.is_null() { "GET" } else { "POST" })
@@ -49,11 +62,7 @@ async fn request(app: &Router, path: &str, cookie: &str, body: Value) -> (u16, S
 #[tokio::test]
 async fn install_requires_auth_confirmation_and_an_available_release() {
     let mut state = app();
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .insert("tester".into(), (db::now() + 120, web::Role::Admin));
+    seed_session(&state, "tester", web::Role::Admin).await;
     let preview = web::router(state.clone());
     let path = "updates/install";
     let cookie = "lifeos=tester";
@@ -89,11 +98,7 @@ async fn integration_tests_are_private_and_use_configured_destinations() -> Resu
     use axum::{routing::post, Json};
     let mut state = app();
     let cookie = "lifeos=test";
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .insert("test".into(), (db::now() + 300, web::Role::Admin));
+    seed_session(&state, "test", web::Role::Admin).await;
     let discord_path = "integrations/discord/test";
     let voice_path = "integrations/voice-monkey/test";
     let preview = web::router(state.clone());
@@ -309,11 +314,7 @@ async fn upgrade_preserves_existing_reminders_and_refreshes_checklist() -> Resul
 #[tokio::test]
 async fn user_access_and_password_reset() -> Result<()> {
     let state = app();
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .insert("test".into(), (db::now() + 300, web::Role::Admin));
+    seed_session(&state, "test", web::Role::Admin).await;
     let router = web::router(state.clone());
     let admin = "lifeos=test";
     let login = json!({"username":"localtester","password":"test-only-user-pass"});
@@ -504,11 +505,7 @@ async fn calendar_for_both_roles() -> Result<()> {
     let mut state = app();
     state.db = db::Db::open(":memory:", chrono_tz::America::New_York)?;
     for (id, role) in [("test", web::Role::User), ("owner", web::Role::Admin)] {
-        state
-            .sessions
-            .lock()
-            .unwrap()
-            .insert(id.into(), (db::now() + 300, role));
+        seed_session(&state, id, role).await;
     }
     let router = web::router(state.clone());
     let user = "lifeos=test";
@@ -605,14 +602,235 @@ async fn calendar_projection_excludes_hidden_and_preserves_cursors() -> Result<(
 }
 
 #[tokio::test]
+async fn linked_sessions_survive_restart_but_are_device_scoped() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("test.sqlite");
+    let open = || {
+        let mut state = app();
+        state.db = db::Db::open(path.to_str().unwrap(), UTC).unwrap();
+        state
+    };
+    let linked = {
+        let state = open();
+        seed_session(&state, "owner", web::Role::Admin).await;
+        let router = web::router(state);
+        let admin = "lifeos=owner";
+        let code = request(&router, "admin/user/setup", admin, json!({}))
+            .await
+            .2;
+        let (status,ordinary,_)=request(&router,"login","",json!({
+            "username":"User","password":"user","new_password":"test-user-account","name":"Test",
+            "new_username":"tester","code":code["code"]
+        })).await;
+        assert_eq!(status, 200);
+        let link = json!({"action":"link","password":"test-user-account"});
+        assert_eq!(
+            request(&router, "accounts", &ordinary, link.clone())
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            request(
+                &router,
+                "accounts",
+                admin,
+                json!({"action":"link","password":"wrong"})
+            )
+            .await
+            .0,
+            403
+        );
+        let (status, cookie, _) = request(&router, "accounts", admin, link).await;
+        assert_eq!(status, 200);
+        assert_eq!(request(&router, "state", admin, Value::Null).await.0, 401);
+        assert_eq!(
+            request(&router, "accounts", &ordinary, json!({"action":"switch"}))
+                .await
+                .0,
+            403
+        );
+        cookie
+    };
+    let state = open();
+    let router = web::router(state.clone());
+    let user = request(&router, "state", &linked, Value::Null).await.2;
+    assert_eq!(user["role"], "user");
+    assert_eq!(user["linked"], true);
+    assert_eq!(
+        request(&router, "admin/sessions/end", &linked, json!({}))
+            .await
+            .0,
+        403
+    );
+    let switch = json!({"action":"switch"});
+    let (status, admin, _) = request(&router, "accounts", &linked, switch.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(request(&router, "state", &linked, Value::Null).await.0, 401);
+    assert_eq!(
+        request(&router, "state", &admin, Value::Null).await.2["role"],
+        "admin"
+    );
+    let unlinked = request(&router, "accounts", &admin, json!({"action":"unlink"}))
+        .await
+        .1;
+    assert_eq!(request(&router, "accounts", &unlinked, switch).await.0, 403);
+    state
+        .db
+        .run(|c| {
+            c.execute("UPDATE sessions SET expires=1", [])?;
+            Ok(())
+        })
+        .await?;
+    assert_eq!(
+        request(&router, "state", &unlinked, Value::Null).await.0,
+        401
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn projects_hierarchy_permissions_and_resources() -> Result<()> {
+    let state = app();
+    seed_session(&state, "owner", web::Role::Admin).await;
+    seed_session(&state, "regular", web::Role::User).await;
+    let router = web::router(state);
+    let change = |p| request(&router, "spaces", "lifeos=regular", p);
+    let mut org = json!({"action":"save","kind":"organization","name":"Studio","color":"#16825C"});
+    assert_eq!(change(org.clone()).await.2["id"], 1);
+    org["parent"] = json!(1);
+    org["name"] = json!("Team");
+    assert_eq!(change(org.clone()).await.2["id"], 2);
+    org["parent"] = json!(2);
+    org["id"] = json!(1);
+    assert_eq!(change(org.clone()).await.0, 400);
+    let project =
+        json!({"action":"save","kind":"project","name":"Launch","color":"#056AE0","parent":2});
+    assert_eq!(change(project).await.2["id"], 3);
+    org["parent"] = json!(3);
+    assert_eq!(change(org.clone()).await.0, 400);
+    org["color"] = json!("invalid");
+    org["parent"] = Value::Null;
+    assert_eq!(change(org).await.0, 400);
+    for kind in ["document", "link", "announcement"] {
+        let mut p = json!({"action":"post","kind":kind,"title":"Reference","space_id":3,"url":"javascript:alert(1)"});
+        if kind != "announcement" {
+            assert_eq!(change(p.clone()).await.0, 400);
+        }
+        p["url"] = json!("https://example.org/docs");
+        assert_eq!(change(p).await.0, 200);
+    }
+    let posts = request(&router, "state?spaces=true", "lifeos=regular", Value::Null)
+        .await
+        .2;
+    assert_eq!(posts["posts"].as_array().unwrap().len(), 3);
+    assert_eq!(change(json!({"action":"archive","id":3})).await.0, 200);
+    let task = json!({"titles":["Draft"],"space_id":3});
+    assert_eq!(
+        request(&router, "tasks/create", "lifeos=regular", task.clone())
+            .await
+            .0,
+        400
+    );
+    let restore = json!({"action":"restore","id":3});
+    assert_eq!(change(restore.clone()).await.0, 403);
+    assert_eq!(
+        request(&router, "spaces", "lifeos=owner", restore).await.0,
+        200
+    );
+    assert_eq!(
+        request(&router, "tasks/create", "lifeos=regular", task)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        request(
+            &router,
+            "tasks/assign",
+            "lifeos=regular",
+            json!({"ids":[1],"space_id":2})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        request(&router, "state", "lifeos=regular", Value::Null)
+            .await
+            .2["tasks"][0]["space_id"],
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn calendar_report_counts_overlaps_and_projects_without_repeating_history() -> Result<()> {
+    let state = app();
+    seed_session(&state, "owner", web::Role::Admin).await;
+    let router = web::router(state.clone());
+    let post = |p: &'static str, input| request(&router, p, "lifeos=owner", input);
+    assert_eq!(
+        post(
+            "spaces",
+            json!({"action":"save","kind":"project","name":"Trip","color":"#228877"})
+        )
+        .await
+        .0,
+        200
+    );
+    for (start, finish, all_day) in [
+        ("2024-02-28T22:30", "2024-02-29T02:30", false),
+        ("2024-02-29", "2024-03-02", true),
+    ] {
+        assert_eq!(
+            post(
+                "calendar/save",
+                json!({"title":"Trip","start":start,"finish":finish,"all_day":all_day,"space_id":1})
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    let date = db::timestamp("2024-02-29T00:00:00Z")?;
+    state.db.run(move|c|{
+        tasks::edit(c,true,"create",serde_json::from_value(json!({"titles":["Pack"],"space_id":1,"due":date}))?)?;
+        tasks::generate(c,date,UTC)?;
+        assert_eq!(tasks::list(c,true)?[0]["space_id"],1);
+        c.execute("UPDATE tasks SET completed=1",[])?;
+        c.execute("INSERT INTO reminders(message,due,sent,frequency,space_id) VALUES('Train',?,1,'daily',1)",[date])?;
+        c.execute("UPDATE reminders SET due=due+86400,sent=0",[])?;
+        Ok(())
+    }).await?;
+    assert_eq!(
+        post("spaces", json!({"action":"archive","id":1})).await.0,
+        200
+    );
+    let range = json!({"from":"2024-02-29","to":"2024-02-29","summary":true});
+    let result = post("calendar/range", range).await.2;
+    assert_eq!(
+        result["rows"],
+        json!([{"events":2,"all_day":1,"seconds":9000,"space_id":1,"tasks":1,"done":1,"planned":0,"reminders":1}])
+    );
+    assert!(!result.to_string().contains("Pack"));
+    assert_eq!(
+        post(
+            "calendar/range",
+            json!({"from":"2024-03-01","to":"2024-02-28"})
+        )
+        .await
+        .0,
+        400
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn large_apple_exports_and_batching() -> Result<()> {
     let mut state = app();
     state.preview = false;
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .insert("owner".into(), (db::now() + 300, web::Role::Admin));
+    seed_session(&state, "owner", web::Role::Admin).await;
     let router = web::router(state.clone());
     let key = request(
         &router,
@@ -673,11 +891,7 @@ async fn large_apple_exports_and_batching() -> Result<()> {
 async fn apple_import_revocation_and_daily_replacement() -> Result<()> {
     let mut state = app();
     state.preview = false;
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .insert("owner".into(), (db::now() + 300, web::Role::Admin));
+    seed_session(&state, "owner", web::Role::Admin).await;
     let router = web::router(state.clone());
     let admin = "lifeos=owner";
     let key = request(
@@ -742,16 +956,8 @@ async fn apple_import_revocation_and_daily_replacement() -> Result<()> {
 #[tokio::test]
 async fn override_only_todays_occurrences() -> Result<()> {
     let state = app();
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .insert("admin".into(), (db::now() + 300, web::Role::Admin));
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .insert("test".into(), (db::now() + 300, web::Role::User));
+    seed_session(&state, "admin", web::Role::Admin).await;
+    seed_session(&state, "test", web::Role::User).await;
     let day = db::day(UTC);
     let [start, end] = db::date_bounds(day, day, UTC)?;
     state
@@ -850,11 +1056,7 @@ async fn override_only_todays_occurrences() -> Result<()> {
 #[tokio::test]
 async fn checklist_and_rules() {
     let state = app();
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .insert("test".to_string(), (db::now() + 300, web::Role::Admin));
+    seed_session(&state, "test", web::Role::Admin).await;
     let router = web::router(state);
     let send = |p: &'static str, b| request(&router, p, "lifeos=test", b);
     let r = send(

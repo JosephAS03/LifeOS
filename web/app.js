@@ -6,12 +6,13 @@ const icon = id => '<svg aria-hidden="true"><use href="/icons.svg#'+id+'"/></svg
 const btn = (action, id, label, cls='') => `<button type="button" data-action="${action}" class="${cls}" title="${label}" aria-label="${label}">${icon(id)}${cls.includes('plain')?'':label}</button>`;
 const pages = {
   today:['Today','layout-dashboard'], tasks:['Tasks','list-checks'], calendar:['Calendar','calendar-days'], reminders:['Reminders','bell'],
+  projects:['Projects','folder-kanban'],organizations:['Organizations','building-2'],
   health:['Health','heart-pulse'], mood:['Mood','smile'], finance:['Finance','wallet'], timeline:['Timeline','history'],
   manage:['Task manager','sliders-horizontal'], rules:['Recurring tasks','repeat-2'], override:['Override','calendar-clock'], settings:['System','settings-2']
 };
 const adminPage = name => ['manage','rules','override','settings'].includes(name);
 function nav(){
-  const name=location.hash.slice(1);
+  const name=location.hash.slice(1).split('/')[0];
   if(data?.role==='user'&&adminPage(name))return 'today';
   return name==='task-summary'||Object.hasOwn(pages,name)?name:'today';
 }
@@ -44,6 +45,7 @@ function toast(msg){
 }
 function signedOut(){
   calendarDay='';calendarFilter='all';
+  calendarMode='day';calScope='';customRange=null;spaceQuery='';showArchived=false;
   clearTimeout(expiryTimer);range=null;categoryFilter='';
   seq++; data=null; page=null; selected.clear();tests.clear();
   $('dialog').close(); $('main').replaceChildren(); $('#console').hidden=true;$('#editor').replaceChildren();
@@ -93,6 +95,7 @@ async function refresh(){
     if(range){query.set('from',range.from);query.set('to',range.to);}
   }
   if(view==='finance')query.set('balances','true');
+  if(['projects','organizations'].includes(view))query.set('spaces','true');
   if(view==='override')query.set('overrides','true');
   const started=Date.now();
   let next;
@@ -105,16 +108,20 @@ async function refresh(){
   serverOffset=next.server_ms-(started+Date.now())/2;
   if(view==='calendar'){
     calendarDay ||= next.today;
-    next.calendar=await api('calendar/month',{date:calendarDay});
+    next.calendar=await api('calendar/range',{...calendarBounds(),summary:calendarMode==='summary'});
     if(id!==seq||view!==nav())return;
     if(!next.google_connected&&calendarFilter==='google')calendarFilter='all';
   }
-  if(page!==view){selected.clear();sort='';direction=1;restoring=false;managerSearch=managerStatus=managerCategory='';window.scrollTo(0,0);}
+  if(page!==view){
+    selected.clear();sort='';direction=1;restoring=false;
+    managerSearch=managerStatus=managerCategory=spaceQuery='';showArchived=false;window.scrollTo(0,0);
+  }
   page=view;data=next;
+  spaceMap=new Map(data.spaces.map(s=>[s.id,s]));
   $('#auth').hidden=true; $('#console').hidden=false;
   render();
 }
-function bg(){if(!busy && !$('dialog').open && !document.hidden && !$('#range:focus-within,.table-filter:focus-within')) refresh().catch(e=>{if(data)toast(e.message)});}
+function bg(){if(!busy && !$('dialog').open && !document.hidden && !$('#range:focus-within,.table-filter:focus-within,#space-search:focus,#cal-custom:focus-within')) refresh().catch(e=>{if(data)toast(e.message)});}
 document.addEventListener('visibilitychange',()=>{
   if(!data||document.hidden)return;
   if(['today','tasks','manage'].includes(page))render();
@@ -134,13 +141,13 @@ function check(tasks,category=false){
   const name=category?t.category:t.title;
   return `<button class="task ${category?'category':''}" role="checkbox" aria-checked="${done}" data-check="${tasks.map(t=>t.id).join(',')}">
     <i>${icon('check')}</i><span>${esc(name)}</span>${category?'<small>'+tasks.filter(t=>t.completed).length+' / '+tasks.length+'</small>':
-      (t.due?'<small class="'+(t.due<now()&&!done?'overdue':'')+'">'+stamp(t.due)+'</small>':'')}</button>`;
+      spaceTag(t.space_id)+(t.due?'<small class="'+(t.due<now()&&!done?'overdue':'')+'">'+stamp(t.due)+'</small>':'')}</button>`;
 }
 function dashboard(){
   const h=new Date().getHours(), list=visible(), queue=focus(),done=list.filter(t=>t.completed).length;
   const mood=data.moods[0],reminder=data.reminders.find(r=>r.frequency||!r.sent);
   return `<div class="welcome">
-      <p>${icon('calendar-days')}${stamp(now(),{weekday:'long',month:'long',day:'numeric'})}</p>
+      <p>${icon('calendar-days')}${dayLabel(data.today,{weekday:'long',month:'long',day:'numeric'})} / J${julian(data.today)}</p>
       <h1>Good ${h<12?'morning':h<18?'afternoon':'evening'}, ${esc(data.role==='admin'?'admin':data.user_name||data.role)}</h1>
       <div>${done} of ${list.length} tasks complete</div>
       <progress value="${done}" max="${list.length||1}"></progress>
@@ -157,6 +164,7 @@ function dashboard(){
            `<a href="#${to}" class="metric"><i class="${id}">${icon(id)}</i>${label}<b>${esc(val)}</b>${icon('chevron-right')}</a>`).join('')}
       </section>
     </div>
+    ${dashboardPosts()}
     <section class="recent"><div class="heading"><h2>Recent activity</h2><a class="more" href="#timeline">Timeline ${icon('move-right')}</a></div>
     ${activity(data.timeline.slice(0,5))}</section>`;
 }
@@ -283,7 +291,7 @@ function confirmUpdate(){
   if(!g.available||!g.package_ready||g.error||g.checking||g.installing||updateBlocker(g))return;
   const form=$('#editor');
   form.innerHTML=`<h2>Install LifeOS v${esc(version)}?</h2>
-    <p class="update-note">LifeOS will download this release from ${esc(g.repo)}, restart, and sign you out. Your data and settings will be kept.</p>
+    <p class="update-note">LifeOS will download this release from ${esc(g.repo)} and restart. Your data, settings and active sessions will be kept.</p>
     <div class="actions"><button type="button" data-action="close" autofocus>Cancel</button>
     <button class="primary">${icon('download')}Install and restart</button></div>`;
   form.onsubmit=e=>{e.preventDefault();installUpdate(version);};
@@ -373,6 +381,7 @@ function system(){
     <dt>Automatic check</dt><dd>Every 5 minutes</dd><dt>Last checked</dt><dd>${g.checked?stamp(g.checked,{dateStyle:'medium',timeStyle:'medium'}):'Pending'}</dd>
     <dt>Status</dt><dd>${esc(g.error || (g.installing?'Installing...':g.checking?'Checking...':g.available?'Update available':g.latest?'Up to date':'Pending'))}</dd></dl>
     <h2>${icon('lock-keyhole')} User account</h2>
+    ${data.user_configured?`<div class="integration"><div><strong>This browser</strong><small>${data.linked?'Admin and User linked':'Separate logins'}</small></div>${data.linked?btn('unlink','unlink','Unlink accounts'):btn('link-account','link-2','Link accounts')}</div>`:''}
     <div class="integration"><div><strong>${esc(data.user_name||'User')}</strong><small>${data.user_configured?esc(data.user_username):'First sign-in: User / user'}</small></div>
       ${data.user_configured?btn('user-password','lock-keyhole','Reset password'):btn('user-code','lock-keyhole','Generate setup code')}</div>
     <div class="integration"><div><strong>Active user sessions</strong><small>${data.user_sessions} signed in</small></div>
@@ -393,9 +402,9 @@ function system(){
 const management = () => page==='manage'||page==='rules';
 const collection = () => page==='rules'?'rules':'tasks';
 const tables = {
-  manage:{id:'ID',title:'Task',category:'Category',due:'Due',completed:'Completion',visible:'Visibility',decay:'Decay (h)',expires:'Expires'},
-  rules:{title:'Task',category:'Category',frequency:'Frequency',every:'Interval',due:'Next due',lead:'Lead (h)',decay:'Decay (h)',active:'Status'},
-  reminders:{message:'Message',due:'Scheduled for',repeat:'Repeat',status:'Status'},
+  manage:{id:'ID',title:'Task',category:'Category',assignment:'Assigned to',due:'Due',completed:'Completion',visible:'Visibility',decay:'Decay (h)',expires:'Expires'},
+  rules:{title:'Task',category:'Category',assignment:'Assigned to',frequency:'Frequency',every:'Interval',due:'Next due',lead:'Lead (h)',decay:'Decay (h)',active:'Status'},
+  reminders:{message:'Message',assignment:'Assigned to',due:'Scheduled for',repeat:'Repeat',status:'Status'},
   mood:{at:'Date',title:'Mood',note:'Note'},
   health:{at:'Date',metric:'Metric',value:'Value',unit:'Unit'},
   finance:{date:'Date',name:'Transaction',account:'Account',amount:'Amount'}
@@ -461,6 +470,7 @@ function healthOverview(){
 function table(){
   const cols=tables[page], bulk=management(), recurring=page==='rules';
   const rows=bulk?managedRows():data[page==='mood'?'moods':page].slice();
+  if(cols.assignment)for(const r of rows)r.assignment=spaceMap.get(r.space_id)?.name||'';
   if(page==='manage')for(const t of rows)t.visible=Number(isVisible(t));
   if(page==='reminders')for(const r of rows){
     const unit={hourly:'hour',daily:'day',weekly:'week',monthly:'month',yearly:'year'}[r.frequency];
@@ -487,7 +497,7 @@ function table(){
   ${Object.entries(cols).map(([k,v])=>`<th aria-sort="${sort===k?direction>0?'ascending':'descending':'none'}"><button class="plain" data-sort="${k}">${v} ${icon('arrow-up-down')}</button></th>`).join('')}
   ${page==='reminders'?'<th></th>':''}</tr></thead><tbody>
   ${rows.map(r=>`<tr>${bulk?`<td><input type="checkbox" aria-label="Select ${esc(r.title)}" data-select="${r.id}" ${selected.has(r.id)?'checked':''}></td>`:''}
-    ${Object.keys(cols).map(k=>'<td>'+(k==='visible'&&r.skipped?'Removed':renderCell(k,r[k]))+'</td>').join('')}
+    ${Object.keys(cols).map(k=>'<td>'+(k==='assignment'?spaceTag(r.space_id):k==='visible'&&r.skipped?'Removed':renderCell(k,r[k]))+'</td>').join('')}
     ${page==='reminders'?'<td>'+(!r.sent||r.frequency?btn('cancel:'+r.id,'x',r.frequency?'Cancel series':'Cancel reminder','plain danger'):'')+'</td>':''}</tr>`).join('')}</tbody></table></div>`;
 }
 function render(){
@@ -498,12 +508,12 @@ function render(){
     (id==='health'?'<small>Personal</small>':id==='manage'?'<small>Administration</small>':'')+
     `<a href="#${id}" class="${section===id?'current':''}">${icon(i)}${label}${id==='tasks'?'<small>'+visible().filter(t=>!t.completed).length+'</small>':''}</a>`).join('');
   const display=admin?'admin':data.user_name||'User';
-  $('#session').innerHTML='<b>'+esc([...display][0].toUpperCase())+'</b><div>'+esc(display)+'<small>'+(admin?'Administrator':'User')+'</small></div>'+btn('logout','log-out','Sign out','plain');
+  $('#session').innerHTML='<b>'+esc([...display][0].toUpperCase())+'</b><div>'+esc(display)+'<small>'+(admin?'Administrator':'User')+'</small></div>'+btn('logout','log-out','Sign out','plain')+btn('switch','arrow-left-right','Switch account');
   $('#crumb').innerHTML='Console '+icon('chevron-right')+pages[section][0];
   $('#status').innerHTML=admin?`<a href="#settings">${g.available?'Update available':'v'+esc(g.installed)} ${icon('settings-2')}</a>`:'';
   document.title=pages[section][0]+' | LifeOS';
   const offset=$('.scroll')?.scrollLeft || 0;
-  $('main').innerHTML=({today:dashboard,tasks:checklist,calendar:calendarView,override:overrideView,'task-summary':taskSummary,settings:system,timeline:()=>title('Timeline')+activity(data.timeline)})[page]?.()??table();
+  $('main').innerHTML=({today:dashboard,tasks:checklist,calendar:calendarView,projects:spacesView,organizations:spacesView,override:overrideView,'task-summary':taskSummary,settings:system,timeline:()=>title('Timeline')+activity(data.timeline)})[page]?.()??table();
   for(const box of document.querySelectorAll('[data-pick]')){
     const scope=box.closest('section')||$('main');
     box.indeterminate=!box.checked&&!!scope.querySelector('[data-key]:checked');
@@ -520,21 +530,21 @@ function choices(label,name,values,value){
   return `<label>${label}<select name="${name}">${values.map(v=>`<option value="${v}" ${v===value?'selected':''}>${v.replaceAll('_',' ')||'No change'}</option>`).join('')}</select></label>`;
 }
 const pair=(a,b)=>'<div class="pair">'+a+b+'</div>';
-function editor(editing){
-  const r=page==='rules',bulk=editing&&selected.size>1;
+function editor(editing,source=page,spaceId){
+  const r=source==='rules',bulk=editing&&selected.size>1;
   const t=editing&&!bulk?data[collection()].find(t=>selected.has(t.id)):{};
   const cat=field('Category','category','text',t.category||'',`list="categories" maxlength="80" placeholder="${bulk?'No change':'General'}"`)+
    '<datalist id="categories">'+[...new Set([...data.tasks,...data.rules].map(t=>t.category))].map(c=>'<option>'+esc(c)+'</option>').join('')+'</datalist>';
   const due=field(r?'Next due':'Due','due','datetime-local',local(t.due),r&&!bulk?'required':'');
   const decay=field('Decay after (hours)','decay','number',t.decay??(bulk?'':12),'min="0" step="any"');
-  if(['tasks','today','manage','rules','task-summary'].includes(page)){
+  if(['tasks','today','manage','rules','task-summary'].includes(source)){
     const name=bulk?'':management()&&!editing?'<label>Task titles, one per line<textarea name="title" rows="4" required></textarea></label>':field('Task title','title','text',t.title,'required maxlength="240"');
-    return name+cat+due+(r?
+    return name+cat+assignmentField(t.space_id||spaceId,bulk)+due+(r?
       pair(choices('Frequency','frequency',[...(bulk?['']:[]),'hourly','daily','weekly','monthly','yearly'],t.frequency||(bulk?'':'daily')),
         field('Interval','every','number',t.every??(bulk?'':1),'min="1" max="365"'))+
       pair(field('Visible before (hours)','lead','number',t.lead??(bulk?'':4),'min="0" step="any"'),decay):decay);
   }
-  if(page==='reminders')return field('Message','message','text','','required maxlength="1500"')+
+  if(source==='reminders')return field('Message','message','text','','required maxlength="1500"')+assignmentField(spaceId)+
     field('Send at','due','datetime-local',local(now()),'required')+
     pair(choices('Repeat','frequency',['once','hourly','daily','weekly','monthly','yearly'],'once'),
       field('Interval','every','number',1,'min="1" max="365" required disabled'));
@@ -544,14 +554,14 @@ function editor(editing){
   return choices('Metric','type',['step_count','sleep_hours','heart_rate','resting_heart_rate','weight'])+
     pair(field('Value','value','number','','min="0" step="any" required'),field('Unit','unit'))+field('Measured at','at','datetime-local',local(now()),'required');
 }
-function openEditor(editing,label){
-  const form=$('#editor'), source=page, ids=editing?[...selected]:[];
+function openEditor(editing,label,source=page,spaceId){
+  const form=$('#editor'), ids=editing?[...selected]:[];
   form.innerHTML=`<div class="heading"><h2>${editing?'Edit '+ids.length+' selected':label}</h2>${btn('close','x','Close','plain')}</div>`+
-    editor(editing)+'<button class="primary">Save '+icon('check')+'</button><p role="alert" hidden></p>';
+    editor(editing,source,spaceId)+'<button class="primary">Save '+icon('check')+'</button><p role="alert" hidden></p>';
   form.onsubmit=async event=>{
     event.preventDefault();
     const p=Object.fromEntries([...new FormData(form)].filter(([,v])=>v!==''));
-    for(const k of ['decay','every','lead','amount','value'])if(k in p)p[k]=Number(p[k]);
+    for(const k of ['decay','every','lead','amount','value','space_id'])if(k in p)p[k]=Number(p[k]);
     for(const k of ['due','at'])if(k in p)p[k]=Math.floor(new Date(p[k]).getTime()/1000);
     let endpoint=source;
     if(['today','tasks','rules','manage','task-summary'].includes(source)){
@@ -583,7 +593,7 @@ document.addEventListener('click',async e=>{
   const b=e.target.closest('button');
   if(e.target.closest('nav a'))document.body.classList.remove('expanded');
   if(!b)return;
-  if(b.dataset.date){calendarDay=b.dataset.date;return render();}
+  if(b.dataset.date)return selectCalendarDay(b.dataset.date);
   if(b.dataset.kind){calendarFilter=b.dataset.kind;return render();}
   if(b.dataset.days)return changeRange(Number(b.dataset.days)===1?null:period(Number(b.dataset.days)));
   if(b.dataset.test)return testIntegration(b.dataset.test);
@@ -591,6 +601,8 @@ document.addEventListener('click',async e=>{
   if(b.dataset.sort){direction=sort===b.dataset.sort?-direction:1;sort=b.dataset.sort;render();return;}
   const action=b.dataset.action;
   if(!action)return;
+  if(['link-account','unlink','switch'].includes(action))return accountAction(action);
+  if(action.startsWith('space:'))return spaceAction(action);
   if(action.startsWith('cal-'))return calendarAction(action);
   if(action==='reset-filter'){managerSearch=managerStatus=managerCategory='';selected.clear();return render();}
   if(['google-auth','health-key','revoke-health','end-sessions'].includes(action))return adminAction(action,b);
@@ -654,7 +666,7 @@ document.addEventListener('change',e=>{
     for(const box of choices)selected[input.checked?'add':'delete'](box.dataset.key);
     return render();
   }
-  if(page==='reminders'&&input.name==='frequency'){
+  if(input.name==='frequency'&&input.querySelector('[value="once"]')){
     $('#editor [name=every]').disabled=input.value==='once';
     return;
   }

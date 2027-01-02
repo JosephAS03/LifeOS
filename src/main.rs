@@ -6,6 +6,7 @@ mod google;
 mod health;
 mod import;
 mod simplefin;
+mod spaces;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -130,7 +131,6 @@ async fn main() -> Result<()> {
         updates: updates.clone(),
         setup_code,
         preview,
-        sessions: Default::default(),
         auth_lock: Default::default(),
         secure: public && setting("LIFE_OS_ALLOW_HTTP").as_deref() != Some("1"),
         http: http.clone(),

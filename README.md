@@ -7,7 +7,7 @@ A Rust web console with two roles sharing one workspace. One process runs the da
 1. Use a Linux x86-64 application server. Extract the LifeOS release and upload the file named `lifeos` to the server root. Leave `data/` and `.env` untouched when upgrading.
 2. Set the startup command to `chmod u+x ./lifeos && exec ./lifeos`. LifeOS uses `SERVER_PORT`, then `PORT`, and listens on all interfaces when either is set. If the environment lacks a port, use `chmod u+x ./lifeos && exec env SERVER_PORT=10976 ./lifeos` with your assigned port.
 3. Configure any optional integrations in the Wispbyte Environment editor (see [.env.example](.env.example)). Start the server. Use its **HTTPS** domain, not its raw IP address. The unauthenticated `/healthz` endpoint returns only `ok`.
-4. Sign in as `admin` with `password`. On a network deployment also enter the private **First sign-in code** from the current startup in the host console. Set a password of at least 12 characters. Until then the default credentials cannot access the dashboard. A restart before setup generates a new code. The password is stored as an Argon2id hash. Sessions expire after 12 hours or on restart.
+4. Sign in as `admin` with `password`. On a network deployment also enter the private **First sign-in code** from the current startup in the host console. Set a password of at least 12 characters. Until then the default credentials cannot access the dashboard. A restart before setup generates a new code. The password is stored as an Argon2id hash. Sessions persist for up to 30 days across refreshes and restarts. The server stores a hash of the session token in SQLite, not a browser password.
 5. Protect access to the server panel, logs, database and backups. Use a private backup of the whole `data/` directory with LifeOS stopped before any replacement. SQLite stores personal records unencrypted. Run one process per database.
 
 ## Development
@@ -20,7 +20,7 @@ Use stable Rust with a native C compiler (bundled SQLite). Run `cargo test --loc
 
 ## Daily use
 
-- As `admin`, open **System > User account > Generate setup code**. Sign out, sign in with `User` / `user`, then enter that code, name, username and a new password together. The code expires in 15 minutes. These initial credentials only open setup; use the new username and password thereafter. Both accounts share Today, Tasks, Calendar, Reminders, Health, Mood, Finance and Timeline.
+- As `admin`, open **System > User account > Generate setup code**. Sign out, sign in with `User` / `user`, then enter that code, name, username and a new password together. The code expires in 15 minutes. These initial credentials only open setup; use the new username and password thereafter. Both accounts share Today, Tasks, Calendar, Projects, Organizations, Reminders, Health, Mood, Finance and Timeline.
 - Only admin can manage task history and recurring task rules, use Override, reset passwords, configure connections, test integrations and install releases. **System > User account > Sign user out** ends all user sessions without changing the password. Resetting the password also ends those sessions.
 - **Task manager** and **Recurring tasks** support filters by title, category and status. Select all applies to the current matches. Reset the filters before clearing all schedules.
 - **Tasks > Checklist** shows visible tasks. Completed tasks expire on the same schedule as unfinished tasks. **Task manager** shows completion, visibility and expiry separately. Undated tasks and zero decay never expire. Changing a schedule's decay also updates live occurrences still using its old window.
@@ -28,7 +28,23 @@ Use stable Rust with a native C compiler (bundled SQLite). Run `cargo test --loc
 - **Administration > Override** removes today's incomplete tasks individually, by category or all at once. This includes recurring tasks due later today. They won't count against completion or trigger alerts, and tomorrow's schedule stays intact. Use **Override > Removed** to restore an item today.
 - **Reminders > Schedule message** can repeat hourly, daily, weekly, monthly or yearly. Choose the interval (e.g., weekly with interval 2 for every other week). Cancel a series from its row. Discord's `/message-me` also accepts `frequency` and `every`.
 
+## Account switching
+
+Open **Switch account** below your name. By default a switch requires the destination password and ends the previous session on this browser. To link a trusted private browser, sign in as admin, select **System > User account > Link accounts**, enter the User password, keep **Link accounts on this browser** checked and switch. The sidebar now switches both ways without another prompt, including after a restart. Tabs in the same browser profile share the active login.
+
+**Anyone with access to this linked browser session can become admin.** Never enable linking on shared devices. Regular User logins do not get this access. Use **Unlink accounts** in System or sign out to end the link. Admin's **Sign user out** and User password resets revoke User sessions and remove links. Switching does not extend the original session's lifetime.
+
+## Projects and organizations
+
+Both roles can create, rename, recolor, move and archive projects and organizations. Only admin can **Reactivate** under **Archived**. Organizations can own suborganizations and projects. Leave a project personal to give it no owner. There is no configured object or nesting limit. Archiving removes an item from new assignment choices without deleting its history, cancelling schedules or archiving its children.
+
+Open a project or organization to assign visible tasks, create events, post announcements and add resources. Documents and links are web URLs only; LifeOS hosts no files. The latest announcements appear on Today. Both roles can assign items; recurring task rules are still managed by admin. Assigning a recurring rule updates matching live tasks and new occurrences. Each item can belong to one project or directly to an organization. Projects also count toward their owning organization and its ancestors.
+
 ## Calendar
+
+**Day** is the default. Day, Week and Month show the Julian day of year (J001 to J365, or J366 in a leap year). Weeks start on Sunday. **Summary** supports calendar months, quarters, years and custom inclusive dates up to ten years. Select a project or organization to filter a schedule or report.
+
+Reports count each overlapping event once and clip timed hours to the date range. All-day events have separate counts. Tasks done compares completion to dated task records, including expired records but excluding overrides. Planned tasks are future recurring previews. Repeating reminders have history from version 1.0.7 onward. Organization rows include descendants using current ownership, so do not sum parent and child rows. Overall totals count items only once. Google event assignments are stored in LifeOS, not sent to Google.
 
 Both roles can add, edit and delete local events. Select a day for the agenda. Times use `LIFE_OS_TIMEZONE`; all-day end dates are inclusive. The calendar also shows dated checklist items, upcoming recurring tasks and reminders. Future occurrences are previews, not extra copies. Expired and overridden tasks stay off the calendar.
 
@@ -65,11 +81,11 @@ Set `DISCORD_TOKEN` and `DISCORD_USER_ID` (the owner's numeric Discord ID, not t
 
 **System > Check now** and the five-minute background job both query the latest published [GitHub release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release), starting immediately on boot. Set `LIFE_OS_REPO=owner/repository` to override `JosephAS03/LifeOS`. For private releases provide a server-only `GITHUB_TOKEN` with read access to repository contents. A 404 can mean no release or no access. A commit to main is not a release.
 
-**System > Install update** is available starting in 1.0.3. The button enables for a newer stable release with a compatible package on Linux x86-64. The five-minute checks never install anything. Back up your data, confirm the version in the dialog, and sign in again after the restart. Versions through 1.0.2 need one manual upgrade. Use a stable, writable filename such as `lifeos-live` for the executable in your startup command.
+**System > Install update** is available starting in 1.0.3. The button enables for a newer stable release with a compatible package on Linux x86-64. The five-minute checks never install anything. Back up your data and confirm the version in the dialog. Upgrading from 1.0.6 or earlier requires one more sign-in. Sessions created on 1.0.7 or later persist through updates. Versions through 1.0.2 need one manual upgrade. Use a stable, writable filename such as `lifeos-live` for the executable in your startup command.
 
 Only the configured official repository `JosephAS03/LifeOS` is eligible. The installer trusts its release publishers. It verifies the ZIP against the GitHub API's SHA-256 digest (not an independent signature), extracts only the root executable, checks its reported version, saves the current executable as `lifeos.previous`, and atomically replaces the running file before restarting. If launch fails, the previous executable is restored. If the new process starts but then fails, stop the server and restore `lifeos.previous` under the startup filename. Keep a separate data backup for schema changes.
 
-To publish an update, bump the version in Cargo.toml, refresh Cargo.lock, commit and push the code, then push a **matching tag**. For example, for version 1.0.5, run `git tag -a v1.0.5 -m "LifeOS 1.0.5"` and `git push origin v1.0.5`. Wait for **Actions > LifeOS for Wispbyte** to finish testing and publishing the Linux ZIP and checksums before choosing **Check now**. Never reuse a published version.
+To publish an update, bump the version in Cargo.toml, refresh Cargo.lock, commit and push the code, then push a **matching tag**. For example, for version 1.0.7, run `git tag -a v1.0.7 -m "LifeOS 1.0.7"` and `git push origin v1.0.7`. Wait for **Actions > LifeOS for Wispbyte** to finish testing and publishing the Linux ZIP and checksums before choosing **Check now**. Never reuse a published version.
 
 ## Health and finance
 
